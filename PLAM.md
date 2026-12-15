@@ -1,13 +1,14 @@
 # odinc2: port of the Odin type checker to Odin
 
-Status: plan agreed, nothing executed yet. Decisions `D1`..`D8` are settled.
+Status: Phases 0–5 passed. M1 is complete.
+Decisions `D1`..`D8` are settled.
 `Odin/` is already checked out at the pin.
 
 ## Goal
 
-Milestone 1 (M1): `odinc2 check <pkg> -export-semantics:json` writes a file
-byte-identical to the C++ compiler's, across the corpus in Phase 0. That is
-the termination condition.
+Milestone 1 (M1): `odinc2 check <pkg> -export-semantics:json -export-semantics-file:<path>`
+writes a file byte-identical to the C++ compiler's, across the corpus in
+Phase 0. That is the termination condition.
 
 Diagnostics do not have to match the C++ compiler's. They have to be
 reasonable: a program the oracle rejects is rejected, syntax errors from
@@ -23,52 +24,60 @@ Diagnostic message text is never changed.
 
 ## Facts the plan rests on
 
-Measured on `Odin/` at `62b013d` (upstream master); to be re-measured at the
-pin, see D1.
+Measured on `Odin/` at `709b1cf` (D1). Line counts are physical lines,
+including comments and blanks. The checker subtotal counts the whole D7
+source files and headers, including the deferred files; the M1 subtotal
+excludes the deferred files. Both set aside the partial ports of `main.cpp`,
+`parser.cpp` and `tokenizer.cpp`. The M1 subtotal also sets aside the asm
+signature code retained from `check_asm.cpp`.
 
 | Fact | Value |
 |---|---|
-| C++ in checker scope | about 85-90k lines |
-| C++ in M1 after stubbing (see Scope) | about 70k lines |
-| Functions (`gb_internal`) in scope | about 1,800 |
-| Largest files | `check_expr` 15.8k, `check_builtin` 9.3k, `checker` 8.6k, `types` 6.4k, `check_type` 5.8k |
-| Build flags | 138, of which 95 apply to `check` |
-| `goto` / genuine switch fallthroughs | 54 / est. 30-50 |
-| Overloaded diagnostics | `error`, `warning`, `syntax_error` on `Token`, `TokenPos`, `Ast *` |
-| Templates | 53, all in `check_asm*`, `check_escape`, `name_canonicalization.hpp` |
-| Dependencies on LLVM code | none in checker files except microarch defaults and `LLVM_VERSION_MAJOR` (affects 128-bit integer alignment) |
+| C++ in checker scope | 90,021 lines |
+| C++ in M1 whole-file subtotal | 67,818 lines |
+| `gb_internal` in checker scope | 1,570 definitions and 266 forward declarations; 1,147 definitions and 245 forward declarations in the M1 subtotal |
+| Largest checker files | `check_expr` 15,540, `check_builtin` 9,318, `checker` 8,533, `types` 6,359, `check_type` 5,705 |
+| Build flags | 136 registrations in `Odin/src/main.cpp:654-815`, including aliases and platform alternatives; 132 on Linux, 95 accepted by `check` |
+| `goto` / switch fallthroughs | 54 `goto` statements; Clang `-Wimplicit-fallthrough` reports 24 unannotated transitions in the Linux checker build (23 in the M1 subtotal), counting macro expansions and excluding empty shared labels |
+| Overloaded diagnostics | `error` and `syntax_error` take `Token`, `TokenPos`, or `Ast *`; `warning` takes `Token` or `Ast *` |
+| Template declarations | 59: 27 `check_asm`, 8 `check_asm_cfg`, 11 `check_escape`, 10 `docs*`, and 3 `name_canonicalization.hpp` |
+| LLVM dependencies | Default microarchitecture and target features use tables; `native` consults LLVM for host CPU/features. `LLVM_VERSION_MAJOR` controls target alignment (`Odin/src/build_settings.cpp:750-767`) and the Linux `no_plt` default (`Odin/src/build_settings.cpp:2071-2079`). |
 
 Findings that constrain the design:
 
-1. **The checker mutates the AST.** It writes about 30 fields across 20 node
-   kinds (`tav` on every expression, `Ident.entity`, `scope` on 12 kinds),
-   builds or rewrites nodes at about 20 sites and clones subtrees at about 15.
-   `core:odin/ast` has no slot for any of it.
+1. **The checker mutates the AST.** It writes `tav` on expressions,
+   `Ident.entity`, and `scope` on several node kinds. It also builds and
+   rewrites nodes and clones subtrees. `core:odin/ast` has no slots for the
+   checker metadata.
 2. **The C++ parser precomputes data the checker reads**: literal values
    (`exact_value_from_token`), interned identifier names, calling convention
    enums, proc tags copied onto body state flags.
 3. **`Type`, `Entity`, `ExactValue`, `Ast` are kind-tagged raw unions**, and
-   entities are re-kinded in place at about 13 sites. They must stay
+   entities are re-kinded in place (11 direct assignments to `e->kind`).
+   They must stay
    `struct { kind, using _: struct #raw_union {...} }`, not Odin tagged unions.
-4. **There is no single-threaded switch** in the C++ checker; most stages add
-   thread pool tasks unconditionally.
+4. **The C++ checker has a partial single-threaded switch.**
+   `-no-threaded-checker` runs the procedure-body check serially and
+   disables threading in the atomic and escape passes. Other stages can
+   still enqueue pool tasks; the flag does not remove the need for D6's queue.
 5. **`core:odin/parser` lags the compiler** in a few places: proc suffix tags
    `#no_type_assert`, `#type_assert`, `#require_results` are dropped;
    `#branch_location` is not recognised; `#no_capture` parameters are
-   rejected; some inline-asm operand forms are lossy. None of the first three
-   are used in `base`/`core`/`vendor`.
+   rejected; some inline-asm operand forms are lossy. The unsupported
+   suffix tags, `#branch_location` and `#no_capture` have no uses in
+   `base`/`core`/`vendor`. `core:reflect` does use `#no_type_assert` as a
+   statement prefix, which `core:odin/parser` handles.
 6. **`base:builtin` and `base:intrinsics` are never parsed** by the C++
    compiler. `parse_setup_import_decl` returns early for the reserved names
-   (`parser.cpp:7137-7141`) and the checker maps them to synthetic scopes
-   (`checker.cpp:6229-6234`). The port does the same.
+    (`Odin/src/parser.cpp:7188-7194`) and the checker maps them to synthetic
+    scopes (`Odin/src/checker.cpp:6219-6224`). The port does the same.
 7. **An oracle exists**: `odin check -export-semantics:json`
    (`semantics_writer.cpp`, 850 lines) writes sorted, pointer-free output.
-   Verified deterministic on the installed compiler: three runs on
-   `examples/demo`, one with `-thread-count:1`, gave identical files.
-8. **Toolchain mismatch today**: installed compiler is nightly `709b1cf`
-   (LLVM 20.1.8); the checkout is `62b013d` and its `core:odin/ast` already
-   differs. The checkout's build script supports LLVM 17-22; the system has
-   23.1.5.
+   At the pin, three runs each on empty `main` and `Odin/examples/demo`
+   gave identical files (250 and 117,173 bytes respectively), including a
+   run of each with `-thread-count:1 -no-threaded-checker`. All runs used
+   `-target:linux_amd64 -no-escape-analysis -no-atomic-analysis -max-error-count:1000`.
+   The export requires `-export-semantics-file:<path>` (`Odin/src/main.cpp:4547-4548`).
 
 ## Decisions (settled)
 
@@ -79,13 +88,13 @@ nightly (LLVM 20.1.8). The installed `odin` is the compiler for odinc2 and
 the oracle; its `base`/`core` are the sources being checked, and its
 `core:odin` is identical to the checkout's.
 
-The line counts and every `file:line` reference in this document were
-measured on `62b013d`, two weeks newer (171k lines of C++ against 167k at the
-pin). Treat them as approximate and re-resolve them in Phase 0.
+The installed `base` and `core` trees match the checkout recursively. The
+pin has 166,817 lines in the top-level `.cpp` and `.hpp` files in `Odin/src/`.
+Source counts and line references in this document use the pin.
 
-A locally built debug oracle (needs LLVM 17-22) is optional but useful in
-Phase 5: comparing against C++ in gdb is the cheapest way to find a
-divergence.
+A locally built debug oracle is optional but useful in Phase 5: comparing
+against C++ in gdb is the cheapest way to find a divergence. The checkout's
+build script auto-detects LLVM 17–22; system `llvm-config` reports 23.1.5.
 
 ### D2. AST: ported `Ast` plus a conversion pass
 
@@ -101,8 +110,7 @@ conversion.
 
 Known losses, handled in the converter or deferred:
 
-- about 80-110 syntax diagnostics only the C++ parser reports; not required
-  (see Goal)
+- syntax diagnostics only the C++ parser reports (see Goal)
 - columns: C++ counts runes, core counts bytes (recompute in the converter)
 - enum field doc comments
 
@@ -142,7 +150,8 @@ the trivial ones are rewritten directly (`array_add` to `append`, `.count` to
 
 `big_int_*` is a shim group over `core:math/big`: `BigInt :: big.Int`, and
 `big_int.odin` implements the 33 `big_int_*` functions the checker uses plus
-the 15 `mp_*` functions it calls directly. `core:math/big` returns errors and
+the 15 `mp_*` functions it calls directly (12 in the M1 whole-file subtotal).
+`core:math/big` returns errors and
 allocates from `context.allocator`; the shims assert on error. Its results
 must match libtommath for decimal printing, `quo`/`rem`/`mod_mod` sign rules
 and shifts of negative values; `big_int.odin` gets its own unit tests for
@@ -166,10 +175,14 @@ Ported in M1: `checker`, `check_expr`, `check_builtin`, `check_type`,
 microarch tables, `error`, `semantics_writer` (the `-export-semantics` flag,
 1:1), `parser.hpp` types, `parser_pos`, the check path of `main.cpp`.
 
-Stubbed: `check_escape` (6.7k), `check_atomics` (2k), asm body checking and
-`asm_tables*` (about 11k), `docs*`, timings, help text. The oracle runs with
+Stubbed: `check_escape` (6,562 lines), `check_atomics` (1,970), asm body
+checking and `asm_tables*` (11,438 lines including the retained signature
+code), `docs*`, timings, help text. The oracle runs with
 `-no-escape-analysis -no-atomic-analysis`. The asm template *signature* check
-stays, because `base:runtime` declares one on amd64.
+stays, because `base:runtime` declares one in `Odin/base/runtime/udivmod128_amd64.odin:5-8`.
+Semantics export also binds asm body references, including lazy declarations,
+to match the pinned writer. Instruction, register, and control-flow
+validation remain deferred.
 
 ### D8. Models
 
@@ -273,6 +286,7 @@ anything from Phase 6.
 ```
 odinc2/
   PLAM.md
+  CORPUS.md             ordered cases, oracle results and prerequisites
   RULES.md              translation rulebook, the prompt prefix for workers
   main.odin             flags (core:flags) and driver, from main.cpp
   checker/              one package; the C++ is one translation unit and
@@ -302,14 +316,13 @@ Each phase ends at a gate. Work does not fan out past a gate that fails.
 
 ### Phase 0: toolchain and oracle
 
-- Re-measure at the pin and re-resolve the `file:line` references in this
-  document (D1).
+- Pin measurements and resolved source references are recorded above (D1).
 - Differential runner: runs oracle and port on a package with fixed flags
   (`-no-escape-analysis -no-atomic-analysis -max-error-count:<large>
   -target:<explicit>`, no `-microarch:native`), diffs the semantics JSON and
   reports the first difference. It also shows both stderr outputs side by
   side, for information only.
-- Corpus list, in order: empty `main`, `base:runtime`, single `core`
+- [`CORPUS.md`](CORPUS.md) lists, in order: empty `main`, `base:runtime`, single `core`
   packages, `examples/all`, `Odin/tests/{internal,issues,core}`, this repo's
   `bac` and `odinc`. Programs with errors (from `tests/issues`) are run only
   to confirm they are rejected with a reasonable message.
@@ -321,9 +334,13 @@ Gate: runner reports identical output for oracle against itself.
 Everything other files depend on, fixed before any body is translated.
 
 1. **Tables by script, no model in the data path.** X-macro lists and static
-   tables: `AST_KINDS` (98), `TOKEN_KINDS` (120), `TYPE_KINDS` (21),
-   `ENTITY_KINDS` (12), `BasicKind` (69), builtin procs (314 rows), target
-   metrics (29), microarch tables, `t_*` globals (174).
+   tables: `AST_KINDS` (99), `TOKEN_KINDS` (120), `TYPE_KINDS` (21),
+    `ENTITY_KINDS` (12), `BasicKind` (68), builtin procs (314 rows), target
+   metrics (28), microarch tables, `t_*` globals (173). The macro counts
+   include sentinel rows; `BasicKind` counts values before `Basic_COUNT`,
+   excluding the `Basic_byte` alias. From the enclosing repository,
+   `timeout -k 5s 300s odin run odinc2/tools/gen_tables` regenerates
+   `odinc2/checker/tables_generated.odin`.
 2. **Types.** Structs and enums from `checker.hpp`, `parser.hpp`, `types.cpp`,
    `entity.cpp`, `exact_value.cpp`, `build_settings.cpp`, `error.cpp`.
    One agent (two at most) for all of them, using the stronger model.
@@ -334,7 +351,7 @@ Everything other files depend on, fixed before any body is translated.
    changes, they do not make them.
 4. **Shims** per D5, with unit tests for `big_int.odin`.
 
-Gate: `odin check odinc2/checker` reports zero errors.
+Gate: `odin check odinc2/checker -no-entry-point` reports zero errors.
 
 ### Phase 2: rulebook and pilot
 
@@ -352,30 +369,71 @@ Gate: `odin check odinc2/checker` reports zero errors.
 Gate: pilot files compile; error rate and cost are acceptable; chunk size is
 fixed.
 
+#### Pilot measurements
+
+The expression input was `Odin/src/check_expr.cpp:5021–5619`:
+`check_binary_expr`, `make_operand_from_node`, and `update_untyped_expr_type`.
+Error rates use physical C++ lines. The first count is from the first check
+with all assigned bodies present; the later counts are from repair checks.
+Counts include cascading diagnostics. Checks on partial drafts and
+post-green review checks are separate.
+
+| Input | Lines | Terra: errors (initial per 1,000 lines) | Luna: errors (initial per 1,000 lines) |
+|---|---:|---|---|
+| `entity.cpp` | 676 | 0 (0.0) | 15 → 2 → 0 (22.2) |
+| `exact_value.cpp` | 1,483 | 4 → 0 (2.7) | 143 → 120 → 84 → 84 (96.4); Sol repair checks: 2 → 0 → 0 |
+| `check_expr.cpp` slice | 599 | 0 (0.0) | 180 → 68 → 30 → 25 → 0 (300.5) |
+
+| Model | Uncached input tokens | Cache-read tokens | Output tokens |
+|---|---:|---:|---:|
+| Terra | 166,257 | 5,525,888 | 31,765 |
+| Luna | 337,480 | 10,073,088 | 38,324 |
+| Sol repair | 87,380 | 2,142,208 | 14,524 |
+
+Token totals include translation and repair follow-ups. An abandoned,
+non-independent Luna expression attempt is excluded; the reported run
+started from the frozen skeleton independently. Sol repaired the Luna
+exact-value draft in a separate scratch package and the original Luna
+counts are retained.
+
+Both assembled pilot packages passed `odin check -no-entry-point` and six
+tests each (four bigint tests and the entity and exact-value smoke tests).
+The main checker skeleton still compiles separately.
+Drafts and logs are under `/tmp/opencode/odinc2-pilot.RiO679/`.
+
+Phase 3's target is **400 physical C++ lines per chunk**, at procedure
+boundaries. Keep oversized procedures intact in the manifest; translate
+them in smaller internal passes if needed. The 599-line sample required
+staged passes even for Terra. Start the bulk work with Terra: it compiled
+all three inputs and used fewer tokens in this pilot. Use the stronger
+model for hard chunks and bounded failures as specified in D8.
+
 ### Phase 3: body translation
 
 - A slicer cuts each C++ file at function boundaries into chunks (size from
   the pilot) and writes a manifest (file, lines, functions, status). It
   annotates each `goto` and each genuine fallthrough in the chunk so they
   cannot be missed.
-- `tools/stitch` puts returned fragments into the target file (see
-  Operating instructions).
+- `tools/stitch` puts returned fragments into the target file:
+  `timeout -k 5s 300s odin run odinc2/tools/stitch -- <file.odin> <fragment>`.
+  Each fragment contains named procedures with their frozen signatures and
+  attributes. Integrate imports and file-scope declarations separately.
 - **Wave 1, one agent per file:** `entity`, `error`, `exact_value`,
   `name_canonicalization`, `semantics_writer`, `parser_pos`,
-  `build_settings`, `check_decl`. About 12k lines. Its purpose is as much to
+  `build_settings`, `check_decl`. 11,424 C++ lines. Its purpose is as much to
   harden `RULES.md` as to translate: every recurring mistake becomes a rule
   before wave 2 starts.
 - **Wave 2, one agent per chunk:** `types`, `checker`, `checker_global`,
-  `check_stmt`, `check_type`, `check_builtin`, `check_expr`. About 100
-  chunks, run in batches of 10-15, chunks of one file in parallel.
+  `check_stmt`, `check_type`, `check_builtin`, `check_expr`. 51,142 C++
+  lines, run in batches of 10-15, chunks of one file in parallel.
 - A worker gets `RULES.md` and its chunk, translates, runs `odin check` in
   its scratch copy, fixes errors in its own procedures for a bounded number
   of rounds, and reports anything the rulebook did not cover.
 - Between batches: stitch, re-check the package, fold new rules into
   `RULES.md`, grep-sweep what is already translated.
 
-Gate: all chunks merged, zero compile errors, no `unimplemented()` outside
-the D7 stubs.
+Gate: all checker chunks merged, zero compile errors, no `unimplemented()`
+outside the D7 stubs and the front-end procedures assigned to Phase 4.
 
 ### Phase 4: front end and driver
 
@@ -384,9 +442,15 @@ Written by hand or by the stronger model; this is new code, not translation.
 - `ast_convert.odin`, with a round-trip test: every node kind in
   `base`/`core` converts without hitting an unhandled case.
 - `packages.odin`, including the `builtin`/`intrinsics` short-circuit.
-- `main.odin` on `core:flags` for the flags `check` needs.
+- `main.odin` on `core:flags` for the flags `check` needs, including
+  `-file`, `-no-entry-point`, and repeatable `-export-semantics-for` from
+  the corpus.
 
 Gate: `odinc2 check` on an empty `main` reaches the checker and exits.
+
+The integrated CLI passed the empty-main gate. The AST conversion smoke test
+converted 1,618 nonempty, non-synthetic files from the pinned `base` and
+`core` sources, covering 74 observed AST kinds.
 
 ### Phase 5: bring-up
 
@@ -404,6 +468,23 @@ Gates, in order:
 3. Identical for `examples/all`.
 4. Identical for the test corpora and this repo's sources. This ends M1.
 
+Bring-up findings:
+
+- The local copy of `core:odin/parser/parser.odin` recognizes
+  `#branch_location` as a basic directive and treats `#row_major` and
+  `#column_major` as modifiers on a type, including in compound literals.
+  The converter sets the pinned `AstMatrixType.is_row_major` field. The
+  core AST and tokenizer are still used unchanged.
+- The local parser enforces the pinned 100-level nesting budget while
+  constructing the AST. All five rejection cases now fail with a
+  source-positioned diagnostic, including the nesting-limit case at `10:69`.
+- `Odin/tests/internal` exposed 94 missing asm body references. Export now
+  binds them through the normal resolver and deferred queues. Its JSON matches
+  at 805,108 bytes.
+- The final Linux amd64 run matched all 30 accepting cases byte for byte,
+  including `core:fmt` (229,732 bytes), and all five rejection cases exited
+  with code 1 and a diagnostic on both compilers.
+
 ### Phase 6: after M1
 
 Escape and atomic analysis, asm checking, docs writer, multi-threading,
@@ -414,7 +495,8 @@ parser-only diagnostics, optional Odin-style rename and idiom pass.
 Rough volumes, not costs.
 
 - Translation output: about 70k lines, 1.0-1.3M tokens.
-- Translation input: about 120 chunks; rulebook is a stable cached prefix.
+- Translation input: one input per chunk plus repair rounds; the rulebook
+  is a stable cached prefix.
 - Kept low by: tables generated by script, frozen signatures so workers do
   not explore, fresh session per chunk, scratch copies so each worker sees only its own
   errors, small files first so rule fixes land before the bulk, sweeps instead of rediscovering the same mistake.
@@ -426,8 +508,105 @@ Rough volumes, not costs.
 | Risk | Mitigation |
 |---|---|
 | Bugs the Odin compiler does not catch: missed fallthrough, `goto` rewrites, value copy where C++ took a reference | pre-annotated chunks, rulebook, differential runs |
-| Float formatting and parsing differ from C (`%.17g`, `strtod`) | call `core:c/libc` at those sites |
+| Float formatting and parsing affect byte equality | use the pinned `gb` formatting shim for serialization and `core:c/libc` where upstream uses `strtod` |
 | 128-bit integer alignment depends on the oracle's LLVM version | hard-code the pinned oracle's value |
 | `core:odin/parser` gaps block a corpus package | D3 |
 | Single-threaded execution blocks on a wait path | D6 review |
 | Upstream moves | stay on the pin until M1 is done |
+
+## Log
+
+- The checker gate uses `-no-entry-point` because the checker is a library:
+  the pinned compiler otherwise requires `main`; with it, unused procedure
+  bodies are still checked.
+- For the oracle's `base:runtime` corpus entry, check `base:runtime` with
+  `-no-entry-point`. Checking the checkout path directly triggers the
+  reserved package-name error. The default semantics export is 63 bytes
+  with empty arrays. Pass repeated
+  `-export-semantics-for:<absolute .odin file>` flags to select its files
+  (`Odin/src/semantics_writer.cpp:457-471`); selecting the installed
+  `core.odin` produced identical 71,882-byte exports twice.
+- `Odin/examples/all` uses a scratch `ODIN_ROOT` with four vendor archives
+  built by the upstream scripts, as documented in `CORPUS.md`.
+- The pinned Linux amd64 oracle reports 16-byte alignment for both `i128`
+  and `u128`, confirmed with `align_of` assertions.
+- The skeleton uses `strings.Builder` for `gbString`, retaining its growable
+  storage and allocator. C++ `String` remains `string`.
+- Preserve the pinned `gb` formatter for `%.17g`: the oracle serializes
+  `f64(0.1)` as `0.10000000000000000`, unlike libc.
+  The shim also preserves the pinned Linux amd64 conversion behavior at
+  and above `2^63`. All 26 scratch oracle vectors matched, including
+  boundary neighbors, large finite values, and nonfinite values.
+- The exact-value pilot hashes Odin's object bytes in the fallback for
+  unhandled value kinds; check C++ layout parity if that branch is reached.
+- The semantics writer's attribute interfaces use pointers to dynamic
+  arrays, so they can refer directly to the owning declaration's array.
+  Its indexed entity pointer is `[^]SemanticsEntity`.
+- Wave 1 checks cleanly with no unimplemented bodies in its eight files.
+  Scratch checks matched three pinned type ID hashes and byte-identical
+  semantics JSON for the empty export and a package declaration with no
+  identifiers. The full corpus is still a Phase 5 gate.
+- `check_decl` iterates the insertion-ordered `PtrSet` shim where C++
+  iterates hash slots. Revisit this if dependent traversal order affects
+  the differential output.
+- The reproducible Wave 2 manifest covers 858 procedures in 125 chunks.
+  It marks 31 chunks as hard and keeps all 17 oversized procedures intact.
+- The first ten Wave 2 `types.cpp` chunks are integrated (211 procedures).
+  Stitch accepts the optional trailing comma that `odinfmt` adds or removes
+  when it wraps a signature; other header token differences still fail.
+- `print_global_groups` is part of the D7 timing exclusion: its only caller
+  gates it on `internal_global_entity_graph`. The import-stage and entity
+  timing hooks still need inactive implementations because the check path
+  calls them even with that option off.
+- All `types.cpp` and checker-critical `checker_global.cpp` Wave 2 chunks
+  are integrated and the whole checker compiles. The single-threaded wait
+  shim now asserts on an unsignalled wait without a current-thread owner.
+  The `MultiMap` shim keeps per-key insertion order; a wrapped upstream
+  bucket cluster can reorder entries on rehash, which can affect which
+  placeholder a global `when` trial sees first.
+- The pinned utf8proc width table is generated for foreign-name validation.
+  The checker reproduces explicit and default microarchitecture names
+  without LLVM; `-microarch:native` is outside the fixed corpus.
+- `add_semantic_attributes` takes a pointer to the owning dynamic array
+  header. Its callers pass the address of the source field, rather than a
+  temporary header.
+- The first twelve `checker.cpp` chunks are integrated (150 procedures).
+  `check_asm_template_body_later` retains the kind assertion and omits the
+  D7 body-scheduling hooks. The declaration and signature checks remain.
+- The remaining `checker.cpp` chunks are integrated. The asm body worker
+  and queued body checker remain D7 stubs. The check entry point drains
+  queued RAD Debugger views without generating display metadata.
+- The Unicode width generator optionally emits the pinned identifier
+  classification table as well. Identifier validation preserves the
+  upstream first-rune-only quirk in `string_is_valid_identifier`, distinct
+  from the scanning loop in `is_string_an_identifier`.
+- All ten statement-checker chunks are integrated. The range checker skips
+  atomic-analysis scheduling under D7; the return checker keeps the
+  `check_unsafe_return` fallback for disabled escape analysis.
+- All seventeen type-checker chunks are integrated. Struct and bit-field
+  tags share the pinned string-unquoting implementation and its allocation
+  contract.
+- The builtin helpers are integrated. Linux `#load` and `#load_directory`
+  use descriptor-relative confinement, and the directory prefetch cache
+  keeps its own path copies. Phase 4 must register sandbox and collection
+  roots in the upstream order when `-sandbox-root` is supplied.
+- All forty-two expression-checker chunks are integrated. Switch case maps
+  retain duplicate hash entries, and compound AST byte copies use slices;
+  the direct libc call type-checked but failed to link. Scratch tests cover
+  integer conversion distances and bounds, UTF-16 constants, the nine
+  builtin hash selectors, and the exact text of an attribute expression.
+- All 125 Wave 2 chunks are integrated, including the 6,121-line builtin
+  dispatcher. The checker compiles and a scratch executable links the
+  checker entry point without LLVM. The only remaining checker stubs are
+  the nine D7 procedures and the Phase 4 front end.
+- The unmodified core parser passed a syntax preflight on 68 files from
+  `base:runtime` and `core:{fmt,strings,bytes,strconv}`, including all five
+  `core:fmt` files. The check driver must resolve inputs such as `core:fmt`
+  through the collection registry before package discovery.
+- In isolated checks, the export for a single integer constant matched the
+  oracle byte for byte. The checker also passed smoke checks for dependency
+  group ordering, Linux amd64 struct layout, and initialization of the
+  universal scope and checker queues.
+- `ScopeMap`'s const and mutable `begin`/`end` overloads collapse to one
+  procedure each because the bodies and mapped Odin types are identical.
+- Checkpoint commits are left to the operator per the enclosing `AGENTS.md`.
