@@ -246,8 +246,9 @@ whole package. Stubs are disjoint, so there is nothing to merge.
 
 **Checkpoints.** `odinc2/` is its own git repository. Commit there locally
 whenever it is useful: at least after every gate, after every stitched batch
-that checks cleanly, and before every sweep. Never push. Do not commit in,
-or modify, the surrounding repository (`bac/`, `odinc/`, `tests/`, ...).
+that checks cleanly, and before every sweep. Never push. This holds for `odinc2/` even though the enclosing
+`AGENTS.md` says not to commit; that rule is for the surrounding
+repository. Do not commit in, or modify, the surrounding repository (`bac/`, `odinc/`, `tests/`, ...).
 `Odin/` is changed only by the Phase 0 checkout.
 
 **Formatting.** Format every `.odin` file with `odinfmt` using the
@@ -487,8 +488,9 @@ Bring-up findings:
 
 ### Phase 6: after M1
 
-Escape and atomic analysis, asm checking, docs writer, multi-threading,
-parser-only diagnostics, optional Odin-style rename and idiom pass.
+Code generation is Milestone 2, below. Also open: escape and atomic
+analysis, asm checking, docs writer, multi-threading, parser-only
+diagnostics, optional Odin-style rename and idiom pass.
 
 ## Token budget
 
@@ -513,6 +515,274 @@ Rough volumes, not costs.
 | `core:odin/parser` gaps block a corpus package | D3 |
 | Single-threaded execution blocks on a wait path | D6 review |
 | Upstream moves | stay on the pin until M1 is done |
+
+## Milestone 2: code generation on `bac`
+
+Status: agreed in discussion, not started. Everything above stays in force
+(operating instructions, formatting, time limits, checkpoints, model roles)
+unless this section says otherwise.
+
+### Goal
+
+`odinc2 build <pkg> -build-mode:obj` writes a Linux amd64 ELF object that,
+linked by the system toolchain, behaves like the program built by the pinned
+`odin`. Object emission is the only mode and must be requested explicitly;
+odinc2 does not link.
+
+Finish line: for every program in the M2 corpus (B0), exit code, stdout and
+stderr equal the oracle's, or the difference is caused by a `bac` limitation
+recorded in `BLOCKERS.md`.
+
+Not in M2: other targets and object formats, debug info, LLVM optimisation
+passes, asm templates, Objective-C, wasm, sanitizers, multi-module or
+threaded code generation, stencil inlining, `#must_tail`.
+
+### Hard constraints
+
+- **`bac/` is not modified.** Not for gaps, not for bugs, not for
+  convenience. A gap or bug becomes an entry in `BLOCKERS.md` (what, minimal
+  reproduction, which corpus programs it blocks) and the work moves on. The
+  owner fixes `bac` himself.
+- `odinc/`, `tests/` and the rest of the surrounding repository are read
+  only. Reusable code is copied into `odinc2/backend/`.
+- Use Opus 5.5 explorers to confirm facts about `bac` and the C++ before
+  building on them. The findings below come from reading, not from running.
+
+### Findings
+
+Measured on `Odin/src` at the pin; estimates are marked.
+
+| Fact | Value |
+|---|---|
+| LLVM backend | 46k lines in 14 files, 442 distinct LLVM functions, 3,293 call sites |
+| Mechanical behind a shim (est.) | about 18.5k lines: `stmt` (96% free of LLVM), `expr` (85%), helpers in `utility`/`general`, generated equal/hasher/map procs, startup and cleanup |
+| Needs fresh design (est.) | about 12k: constants, type info tables, calls and prologue, SIMD and matrix arithmetic, the load/store/address primitives |
+| Dropped (est.) | about 9k: debug, opt, passes, LLVM type mapping, object emission, asm templates |
+| ABI logic (est.) | about 2.8k reusable after retyping from LLVM types to `Type` |
+| Seam | about 40 `lb_*` primitives; most used: `lb_type` 496, `lb_emit_conv` 473, `lb_const_int` 221, `lb_emit_load` 202, `lb_create_block` 180 |
+| Builtins handled in the backend | 199 (71 SIMD, 128 other) |
+| Runtime procedures called by name | 71 call sites |
+
+What `bac` is: a per-procedure code generator. It returns code bytes,
+relocations, constants and debug tables. It has no module, symbol table,
+global data, object writer or loader, and it does not classify arguments.
+All of that is the front end's, as in `odinc/gen.odin` and `odinc/elf.odin`.
+
+What the checker already provides after `check_parsed_files`: all procedure
+bodies including instantiated generics (`info.all_procedures`), the minimum
+dependency set, `variable_init_order`, `entry_point`, `init_procedures`,
+`fini_procedures`, the type info set, foreign imports, constant values and
+layouts. Not ported: ABI lowering and name mangling.
+
+`odinc/gen.odin` cannot be adapted; it reads `core:odin/ast` through
+`odinc/typecheck`'s own types. Copy and retype from `odinc`: the System V
+classifier (`gen.odin:95-318`), the 128-bit helpers (`gen.odin:3078-3432`),
+`emit_proc_code`, and `elf.odin`.
+
+### Decisions
+
+**E1. Port behind a shim.** The LLVM backend's lowering code is translated
+the same way the checker was, keeping names. A shim is hand-written Odin
+that keeps the backend's helper names (`lb_emit_load`, `lb_emit_store`,
+`lb_emit_struct_ep`, `lb_emit_conv`, `lb_create_block`, ...) and implements
+them on `bac` nodes instead of LLVM calls.
+
+**E2. Values.** `lbValue` carries a `bac` node and a `Type`. A scalar value
+is its node. An aggregate value (string, slice, `any`, union, struct, tuple,
+complex) is the address of memory holding it, flagged as such. The C++
+recovers addresses by inspecting LLVM IR (`lb_is_plain_load`, 142 `LLVMIsA*`
+sites); the shim answers those questions from the flag.
+
+**E3. Types and layout.** `lb_type`, `lb_sizeof` and LLVM struct indices are
+not ported. Every use is retargeted to `type_size_of`, `type_align_of`,
+`type_offset_of` and Odin field indices. This is a rule for translators, with
+the shim offering same-named helpers that take `^Type`.
+
+**E4. Control flow: block adapter.** `lb_create_block`, `lb_start_block`,
+`lb_emit_jump`, `lb_emit_if` are implemented on raw `bac` nodes with lazy
+memory phis; statement lowering is translated unchanged. Odin's control flow
+is reducible, which is all `bac` supports. Per block: a Region or Loop node,
+a memory phi, pending predecessors, and flags `started`, `is_loop`, `dead`.
+
+- Loop headers must be `Loop` nodes when started. They are identified by
+  block name (`for.loop`, `for.body`, `*.loop`, `for.unroll.loop.*`,
+  `loop.loop`); a speculative Loop that gets no back edge is dissolved the
+  way `ssa.end_loop` does it.
+- Memory is the only value needing lazy phis, since locals are stack slots.
+- Emission into a block with no live predecessor is suppressed entirely.
+- Three C++ patterns are emulated in the adapter: `LLVMBuildSwitch` as an
+  if-chain, erasing a just-emitted conditional branch (constant `if`), and
+  `LLVMPositionBuilderBefore` (one site, `stmt.cpp:2987`).
+- The client creates no `Jump` or `Always` nodes and never runs peepholes on
+  its placeholder nodes.
+
+This is confirmed by reading only. Phase B1 proves it. **If it fails, `bac`
+is still not changed:** the control-flow parts (`llvm_backend_stmt.cpp`,
+about 4k lines, plus the short-circuit, ternary and `or_*` paths in
+`llvm_backend_expr.cpp`) are written fresh on `ssa.start_if`,
+`ssa.start_loop` and `ssa.start_block`, and only the block-free code is
+translated.
+
+**E5. Odin calling convention fits `bac`.** It is internal, so it is defined
+within `bac`'s limits: non-register aggregates by pointer, at most two
+return registers per class, further results through hidden pointers,
+`context` as an ordinary pointer parameter. True System V is needed only for
+`"c"` and foreign procedures.
+
+**E6. Constants and data.** `lb_const_value` and the type info tables are
+redesigned to write bytes plus relocations into front-end-owned globals,
+which the ELF writer emits. Nothing is needed from `bac`.
+
+**E7. Unsupported features.** One registry, three behaviours.
+
+| Mode | Flag | Behaviour |
+|---|---|---|
+| Default | none | the operation compiles to a trap; the compiler prints a list of what was replaced and where |
+| Errors | `-unsupported:error` | every replacement is a compile error; the output is the porting to-do list |
+| Plain atomics | `-plain-atomics` | atomics become ordinary loads and stores, thread-locals become ordinary globals; everything else still traps |
+
+Sorting of `bac`'s gaps:
+
+| Handling | Items |
+|---|---|
+| Emulate in the front end | 128-bit integers as pairs with libgcc calls; `bswap`, `clz`, rotates, bit reverse; overflow and saturating arithmetic; switch as if-chain; `sqrt`, `floor`, `ceil`, `trunc`, `min`, `max`, `fma` through library calls; `f16` through conversion library calls; `expect`, `prefetch`, `cpu_relax` as no-ops; `debug_trap` as trap; byte-swapped endian types |
+| Registry (trap by default) | atomics and fences; thread-locals; volatile and non-temporal access; SIMD beyond what `bac` has (no scalarising in M2); asm templates and raw inline asm (`cpuid`, `xgetbv`, valgrind); `alloca`; return, frame and stack address; `c_va_*`; Objective-C; wasm intrinsics; `syscall` outside Linux amd64; naked procedures |
+| `BLOCKERS.md` when hit | missing `AL` for C varargs calls; stack arguments not 8 bytes in C calls; more than two return registers in C calls; automatic FMA fusion changing float results; any `bac` assert or miscompile |
+
+`base:runtime` declares an asm template on amd64 (`udivmod128`); it goes
+through the registry like any other.
+
+**E8. Type representation.** How types `bac` lacks are carried.
+
+| Type | Representation | Operations |
+|---|---|---|
+| `f16`, `f16le`, `f16be` | 16-bit integer holding the bits; never a float register | widen with `runtime.f16_to_f32`, operate or compare in `f32`, narrow with `runtime.f32_to_f16` (`base/runtime/internal.odin`) |
+| `complex32`, `quaternion64` | memory aggregate of `f16` | as above, per component |
+| `i128`, `u128` and endian variants | two 64-bit halves in memory | add, subtract, compare, shifts and bit operations by hand; multiply, divide and float conversion through library calls, as in `odinc/gen.odin:3078-3432` |
+| Endian integers and floats | the platform type with stored bytes possibly swapped | unchanged from the C++: convert to platform order, operate, convert back. Only `lb_emit_byte_swap` is reimplemented: shifts, masks and ors for 16, 32, 64 bits; halves swapped and exchanged for 128; floats through a bit cast |
+| Other complex and quaternion, matrices | memory aggregates | scalar code per component |
+| `bool` kinds, `rune`, `typeid`, pointers | integers of their size | native |
+| `#simd` vectors | `bac` vector types where it has them | what `bac` lacks goes to the registry |
+
+`f16` in a foreign C call is a registry item; the convention needs a float
+register.
+
+**E9. Three tiers, and how a feature moves between them.**
+
+1. Emulated: correct, silent, no flag. The first row of the sorting table in
+   E7 and everything in E8.
+2. Unsupported: the registry. One operation is replaced by a trap; emission
+   of the rest of that block stops, as it is unreachable; the rest of the
+   procedure and program compiles. A procedure whose body is an asm template
+   is a procedure that traps.
+3. Atomics and thread-locals: tier 2 by default, tier 1 under
+   `-plain-atomics`.
+
+A tier 1 emulation that turns out wrong, or that does not converge, is moved
+to tier 2 and logged. A silent miscompile is never left in place: if a
+feature cannot be made correct, it traps.
+
+**E10. Layout.**
+
+```
+odinc2/
+  backend/              one package, imports ../checker and ../../bac
+    shim.odin           lbValue, lbAddr, the ~40 primitives
+    blocks.odin         block adapter (E4)
+    abi.odin            classification on ^Type; Odin and C conventions
+    data.odin           globals, constants, relocations
+    unsupported.odin    registry (E7)
+    elf.odin            copied from odinc
+    llvm_backend*.odin  translated files, C++ names kept
+  BLOCKERS.md
+  RULES-BACKEND.md
+```
+
+### Phases
+
+**B0. Corpus and runner.** A runner that builds a program with the oracle
+and with odinc2 (`-build-mode:obj`, then the same link step for both where
+possible), runs both under `timeout`, and compares exit code, stdout and
+stderr. Corpus, in order: empty `main`; a program printing through
+`runtime.print_string`; `fmt.println` hello world; the surrounding
+repository's `test-programs/`; the programs in `tests/TESTS.md` as
+standalone files; selected `Odin/tests/core` and `Odin/tests/internal`
+packages. Record for each which flags it needs (`-plain-atomics`).
+
+Gate: the runner reports identical behaviour for oracle against itself.
+
+**B1. Spike: shim core and block adapter.** Hand-written by a Sol-class
+agent: `shim.odin` for scalars, loads, stores, locals, calls;
+`blocks.odin`; `elf.odin`; a minimal driver. Test procedures are built by
+calling the shim directly, without any translated code, and cover: nested
+`if`, `for` with `break`/`continue`/labels, switch with `fallthrough` and a
+late default, short-circuit conditions into shared blocks, a phi site,
+code after `return`, an infinite loop, a loop with several back edges.
+Each runs natively and its result is checked.
+
+Gate: all spike procedures run correctly at every `bac` optimisation level.
+This decides E4. Then stop once and report (the one review stop of M2):
+which route E4 takes, the shim API, and `BLOCKERS.md` so far.
+
+**B2. Skeleton.** As Phase 1 above: types from `llvm_backend.hpp` rewritten
+for E2 by one agent; one agent per file for signatures and stubs; dropped
+files and functions (debug, opt, passes, LLVM type mapping, asm, Objective-C)
+are not stubbed but listed in the manifest as excluded.
+
+Gate: `odin check odinc2/backend` reports zero errors.
+
+**B3. Rulebook and pilot.** `RULES-BACKEND.md` adds to `RULES.md`: `.value`
+handling, E2 and E3 rewrites, what to do at a direct `LLVM*` call (use a
+shim primitive; if none fits, stop and request one, never improvise),
+`LLVMIsConstant` branches, attributes and metadata (dropped). Pilot on
+`lb_build_if_stmt`, one range-loop builder, and a slice of
+`lb_build_expr_internal`.
+
+Gate: pilot compiles and its procedures run correctly in the B1 harness.
+
+**B4. Translation.** Waves and stitching as in Phase 3. Wave 1:
+`llvm_backend_stmt.cpp` (or its fresh rewrite if E4 failed). Wave 2:
+`expr`, the mechanical parts of `utility`, `general`, `proc` (call
+expressions, variadics, non-SIMD builtins), `backend` (equal, hasher, map
+procedure generators, startup, cleanup, main).
+
+Gate: zero compile errors, no `unimplemented()` outside B5's list.
+
+**B5. Hand-written parts.** Sol-class agents, new code: `data.odin` and the
+redesign of `lb_const_value` and the type info tables (E6); the type
+representations of E8; `abi.odin`,
+`lb_emit_call`, `lb_begin_procedure_body`, `lb_create_procedure` (E5);
+`lb_emit_conv` transmutes; vector and matrix arithmetic (scalar paths;
+vectors through the registry); the builtin dispatcher against the E7 table;
+the driver replacing `lb_generate_code`; name mangling; the instrumentation
+pass (about 100 lines); the flags of E7 and `-build-mode:obj` in
+`main.odin`.
+
+Gate: an empty `main` builds, links and exits 0.
+
+**B6. Bring-up.** Walk the corpus in order; first difference, fix, repeat;
+three rounds without progress moves on, as in Phase 5. A crash or wrong
+result traced into `bac` goes to `BLOCKERS.md` with a reproduction built
+from `bac` API calls only, and every corpus program it blocks is marked.
+
+Gates, in order:
+
+1. `runtime.print_string` program matches.
+2. `fmt.println` hello world matches.
+3. `test-programs/` match.
+4. `tests/TESTS.md` programs match.
+5. The selected `Odin/tests` packages match, or are marked blocked.
+
+### Risks
+
+| Risk | Mitigation |
+|---|---|
+| E4 holds on the spike but a later pattern needs a late forward edge into a started block | adapter asserts on it; non-loop regions and their memory phis are built to grow |
+| Aggregate-as-address (E2) is applied inconsistently by translators | rulebook, and shim helpers that assert on the flag |
+| `bac` asserts on adapter-built graphs (phi and region input counts, Loop with more than two inputs, dangling nodes) | covered by the B1 spike cases; otherwise `BLOCKERS.md` |
+| Float output differs because of FMA fusion | compare with it noted; log programs affected |
+| Hello world reaches atomics or thread-locals | corpus entries record that they need `-plain-atomics` |
+| Estimates of the mechanical share are off | B3 pilot measures it before the bulk |
 
 ## Log
 
