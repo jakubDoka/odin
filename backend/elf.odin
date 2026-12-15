@@ -1,7 +1,7 @@
 package backend
 
-import "../../bac"
-import "../../utils/arna"
+import "../vendored/odin-son/bac"
+import "../vendored/odin-son/utils/arna"
 import "core:mem"
 import "core:slice"
 

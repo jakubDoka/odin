@@ -1,6 +1,6 @@
 package backend
 
-import "../../bac"
+import "../vendored/odin-son/bac"
 import "../checker"
 import "base:runtime"
 import "core:fmt"

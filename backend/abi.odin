@@ -1,9 +1,9 @@
 package backend
 
-import "../../bac"
-import "../../bac/amd64"
-import "../../bac/ssa"
-import "../../utils/arna"
+import "../vendored/odin-son/bac"
+import "../vendored/odin-son/bac/amd64"
+import "../vendored/odin-son/bac/ssa"
+import "../vendored/odin-son/utils/arna"
 import "../checker"
 import "core:mem"
 import "core:slice"

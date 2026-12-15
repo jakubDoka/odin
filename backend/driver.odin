@@ -1,6 +1,6 @@
 package backend
 
-import "../../utils/arna"
+import "../vendored/odin-son/utils/arna"
 import "../checker"
 import "core:fmt"
 import "core:os"

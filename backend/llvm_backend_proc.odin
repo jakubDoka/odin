@@ -1,6 +1,6 @@
 package backend
 
-import "../../bac/ssa"
+import "../vendored/odin-son/bac/ssa"
 import "../checker"
 import "base:runtime"
 import "core:fmt"

@@ -1,8 +1,8 @@
 package backend
 
-import "../../bac"
-import "../../bac/amd64"
-import "../../bac/ssa"
+import "../vendored/odin-son/bac"
+import "../vendored/odin-son/bac/amd64"
+import "../vendored/odin-son/bac/ssa"
 import "../checker"
 
 lb_builtin_unsigned_type :: proc(size: i64) -> ^Type {

@@ -1,8 +1,8 @@
 package backend
 
-import "../../bac"
-import "../../bac/ssa"
-import "../../utils/arna"
+import "../vendored/odin-son/bac"
+import "../vendored/odin-son/bac/ssa"
+import "../vendored/odin-son/utils/arna"
 
 lbBlock :: struct {
 	name:                         string,

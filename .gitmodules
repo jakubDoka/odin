@@ -1,0 +1,3 @@
+[submodule "vendored/odin-son"]
+	path = vendored/odin-son
+	url = https://github.com/jakubDoka/odin-son
