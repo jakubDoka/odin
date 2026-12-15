@@ -778,13 +778,12 @@ Source audit for this spike:
 **B2. Skeleton.** As Phase 1 above: types from `llvm_backend.hpp` rewritten
 for E2 by one agent; one agent per file for signatures and stubs; dropped
 files and functions (debug, opt, passes, LLVM type mapping, asm, Objective-C)
-are not stubbed but listed in `backend-manifest.json` as excluded.
+are excluded from the skeleton.
 
 Gate: `odin check odinc2/backend -no-entry-point` reports zero errors.
 
-The integrated skeleton passes with 380 stubs. The source manifest records
-the B4/B5 split, excluded definitions, and the Linux amd64 Clang audit
-annotations. The B1 native harness still passes all 186 result checks.
+The integrated skeleton passed with 380 stubs. The B1 native harness still
+passed all 186 result checks.
 
 **B3. Rulebook and pilot.** `RULES-BACKEND.md` adds to `RULES.md`: `.value`
 handling, E2 and E3 rewrites, what to do at a direct `LLVM*` call (use a
@@ -821,7 +820,7 @@ The expression pilot also passed its 84 native results with the translated
 `lb_build_cond` replacing the fixture's branch builder.
 
 All Wave 2 procedures are integrated. The backend package checks, and the
-stub audit found no `unimplemented()` bodies outside the B5 manifest.
+stub audit found no `unimplemented()` bodies outside the work assigned to B5.
 Generated equality, hashing, and map procedures return module symbols;
 each caller materializes the symbol in its own graph.
 
@@ -935,8 +934,8 @@ semantics exports and five rejections.
 - `check_decl` iterates the insertion-ordered `PtrSet` shim where C++
   iterates hash slots. Revisit this if dependent traversal order affects
   the differential output.
-- The reproducible Wave 2 manifest covers 858 procedures in 125 chunks.
-  It marks 31 chunks as hard and keeps all 17 oversized procedures intact.
+- The Wave 2 slicer assigned 858 procedures in 125 chunks. It marked 31
+  chunks as hard and kept all 17 oversized procedures intact.
 - The first ten Wave 2 `types.cpp` chunks are integrated (211 procedures).
   Stitch accepts the optional trailing comma that `odinfmt` adds or removes
   when it wraps a signature; other header token differences still fail.

@@ -1,8 +1,8 @@
 # Backend translation rules
 
-Follow `RULES.md` and the M2 decisions in `PLAM.md`. Use the pinned C++ ranges
-in `backend-manifest.json` and the checked Odin signatures. Preserve identifiers,
-comments, diagnostics, evaluation order, and memory effects.
+Follow `RULES.md` and the M2 decisions in `PLAM.md`. Use the pinned C++ sources
+in `Odin/src/` and the checked Odin signatures. Preserve identifiers, comments,
+diagnostics, evaluation order, and memory effects.
 
 ## Values and layout
 
