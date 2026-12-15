@@ -1,7 +1,7 @@
 package backend
 
-import "../vendored/odin-son/bac"
 import "../checker"
+import "../vendored/odin-son/bac"
 import "core:fmt"
 import "core:strings"
 
@@ -11,8 +11,8 @@ lbDataImage :: struct {
 }
 
 lbStaticValue :: struct {
-	image:   lbDataImage,
-	storage: lbSymbol,
+	image:    lbDataImage,
+	storage:  lbSymbol,
 	is_undef: bool,
 }
 

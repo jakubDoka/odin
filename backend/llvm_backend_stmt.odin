@@ -3378,7 +3378,12 @@ lb_build_static_variables :: proc(p: ^lbProcedure, vd: ^checker.AstValueDecl) {
 			continue
 		}
 
-		mangled_name := fmt.aprintf("%s-.%s-%d", p.name, e.token.string, e.token.pos.offset)
+		mangled_name := fmt.aprintf(
+			"%s-.%s-%d",
+			p.name,
+			e.token.string,
+			e.token.pos.offset,
+		)
 		global := lb_data_declare(m, e.type, mangled_name)
 		item := &m.elf_data[global.id]
 		item.align = max(item.align, int(e.Variable.custom_align))
@@ -3386,20 +3391,36 @@ lb_build_static_variables :: proc(p: ^lbProcedure, vd: ^checker.AstValueDecl) {
 		if len(vd.values) > 0 {
 			assert(len(vd.names) == len(vd.values))
 			tav := checker.type_and_value_of_expr(vd.values[i])
-			assert(tav.mode == checker.Addressing_Constant || tav.mode == checker.Addressing_Invalid)
+			assert(
+				tav.mode == checker.Addressing_Constant ||
+				tav.mode == checker.Addressing_Invalid,
+			)
 			if tav.value.kind != .ExactValue_Invalid {
 				cc := LB_CONST_CONTEXT_DEFAULT_NO_LOCAL
 				cc.is_rodata = e.Variable.is_rodata
-				if checker.is_type_any(e.type) && !checker.is_type_untyped_nil(tav.type) {
+				if checker.is_type_any(e.type) &&
+				   !checker.is_type_untyped_nil(tav.type) {
 					var_type := checker.default_type(tav.type)
-					box := lb_data_declare(m, var_type, fmt.aprintf("__$static_any::%s", mangled_name))
-					lb_data_write_initializer(m, box, lb_const_value(m, var_type, tav.value, cc))
+					box := lb_data_declare(
+						m,
+						var_type,
+						fmt.aprintf("__$static_any::%s", mangled_name),
+					)
+					lb_data_write_initializer(
+						m,
+						box,
+						lb_const_value(m, var_type, tav.value, cc),
+					)
 					image := lb_data_image(m, e.type)
 					lb_data_write_reloc(&image, 0, box)
 					lb_data_write_bits(&image, 8, 8, u128(lb_typeid(var_type)))
 					lb_data_set_image(m, global, image)
 				} else {
-					lb_data_write_initializer(m, global, lb_const_value(m, e.type, tav.value, cc))
+					lb_data_write_initializer(
+						m,
+						global,
+						lb_const_value(m, e.type, tav.value, cc),
+					)
 				}
 			}
 		}

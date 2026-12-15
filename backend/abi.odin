@@ -1,10 +1,10 @@
 package backend
 
+import "../checker"
 import "../vendored/odin-son/bac"
 import "../vendored/odin-son/bac/amd64"
 import "../vendored/odin-son/bac/ssa"
 import "../vendored/odin-son/utils/arna"
-import "../checker"
 import "core:mem"
 import "core:slice"
 
@@ -622,7 +622,9 @@ lb_abi_call :: proc(
 
 	b := lb_current_block(p)
 	regs[0], regs[1] = b.ctrl, b.mem
-	extra := bac.Call{ccid = ft.ccid}
+	extra := bac.Call {
+		ccid = ft.ccid,
+	}
 	if symbol := bac.get_extra(&p.ir, callee.node, bac.Tup);
 	   bac.get_node(&p.ir, callee.node).itype == .Proc_Addr {
 		extra.cid = symbol.idx

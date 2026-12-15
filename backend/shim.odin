@@ -1,19 +1,19 @@
 package backend
 
+import "../checker"
 import "../vendored/odin-son/bac"
 import "../vendored/odin-son/bac/amd64"
 import "../vendored/odin-son/bac/ssa"
 import "../vendored/odin-son/utils/arna"
-import "../checker"
 import "base:intrinsics"
 import "base:runtime"
 
 Type :: checker.Type
 
 lbValue :: struct {
-	node:       bac.Node_ID,
-	type:       ^Type,
-	is_address: bool,
+	node:         bac.Node_ID,
+	type:         ^Type,
+	is_address:   bool,
 	static_value: ^lbStaticValue,
 }
 
@@ -212,24 +212,39 @@ lb_const_int :: proc(p: ^lbProcedure, type: ^Type, bits: i64) -> lbValue {
 	if checker.is_type_integer_128bit(core) {
 		low, high := bits, bits >> 63
 		if checker.is_type_different_to_arch_endianness(core) {
-			low, high = i64(intrinsics.byte_swap(u64(high))), i64(intrinsics.byte_swap(u64(low)))
+			low, high =
+				i64(intrinsics.byte_swap(u64(high))),
+				i64(intrinsics.byte_swap(u64(low)))
 		}
 		value := lb_wide_from_words(
-			p, core, lb_const_int(p, checker.t_u64, low), lb_const_int(p, checker.t_u64, high),
+			p,
+			core,
+			lb_const_int(p, checker.t_u64, low),
+			lb_const_int(p, checker.t_u64, high),
 		)
 		value.type = type
 		return value
 	}
 	dt := lb_scalar_dt(type)
 	assert(dt not_in bac.FLOAT_DTS)
-	return {lb_retain(p, bac.add_c_int(&p.ir, "int", dt, bits)), type, false, nil}
+	return {
+		lb_retain(p, bac.add_c_int(&p.ir, "int", dt, bits)),
+		type,
+		false,
+		nil,
+	}
 }
 
 lb_const_float :: proc(p: ^lbProcedure, type: ^Type, value: f64) -> lbValue {
 	dt := lb_scalar_dt(type)
 	assert(dt in bac.FLOAT_DTS)
 	bits := transmute(i64)value
-	return {lb_retain(p, bac.add_c_int(&p.ir, "float", dt, bits)), type, false, nil}
+	return {
+		lb_retain(p, bac.add_c_int(&p.ir, "float", dt, bits)),
+		type,
+		false,
+		nil,
+	}
 }
 
 lb_emit_symbol_value :: proc(p: ^lbProcedure, symbol: lbSymbol) -> lbValue {
@@ -241,7 +256,12 @@ lb_emit_symbol_value :: proc(p: ^lbProcedure, symbol: lbSymbol) -> lbValue {
 	case .Data:
 		global := bac.add_global(&p.ir, "global", symbol.id)
 		node := bac.add_global_addr(&p.ir, "address", global)
-		return {lb_retain(p, node), checker.alloc_type_pointer(symbol.type), false, nil}
+		return {
+			lb_retain(p, node),
+			checker.alloc_type_pointer(symbol.type),
+			false,
+			nil,
+		}
 	}
 	return {}
 }
@@ -1304,7 +1324,11 @@ lb_emit_simd_insert_element :: proc(
 	lb_emit_store(p, result, vector)
 	lane := lb_emit_simd_lane_ptr(p, lb_addr_get_ptr(p, result), index)
 	type := checker.type_deref(lane.type)
-	lb_emit_store(p, {node = lane.node, type = type}, lb_emit_conv(p, elem, type))
+	lb_emit_store(
+		p,
+		{node = lane.node, type = type},
+		lb_emit_conv(p, elem, type),
+	)
 	return {node = result.node, type = result.type, is_address = true}
 }
 
@@ -1315,17 +1339,28 @@ lb_emit_simd_extract_element :: proc(
 	assert(vector.is_address)
 	ptr := lb_address_from_load_or_generate_local(p, vector)
 	lane := lb_emit_simd_lane_ptr(p, ptr, index)
-	return lb_emit_load_storage(p, {node = lane.node, type = checker.type_deref(lane.type)})
+	return lb_emit_load_storage(
+		p,
+		{node = lane.node, type = checker.type_deref(lane.type)},
+	)
 }
 
-lb_emit_simd_lane_ptr :: proc(p: ^lbProcedure, ptr, index: lbValue) -> lbValue {
+lb_emit_simd_lane_ptr :: proc(
+	p: ^lbProcedure,
+	ptr, index: lbValue,
+) -> lbValue {
 	type := checker.base_type(checker.type_deref(ptr.type))
 	assert(type.kind == .Type_SimdVector)
 	count := type.SimdVector.count
 	assert(count > 0 && (count & (count - 1)) == 0)
 	index := lb_emit_conv(p, index, checker.t_int)
 	// LLVM leaves out-of-range intrinsic indices undefined; keep the address within the slot.
-	index = lb_emit_binop(p, .And, index, lb_const_int(p, checker.t_int, count - 1))
+	index = lb_emit_binop(
+		p,
+		.And,
+		index,
+		lb_const_int(p, checker.t_int, count - 1),
+	)
 	return lb_emit_array_ep(p, ptr, index)
 }
 
@@ -1337,12 +1372,20 @@ lb_emit_conv :: proc(p: ^lbProcedure, value: lbValue, type: ^Type) -> lbValue {
 	if value.type == type do return value
 	src_base, dst_base := checker.base_type(value.type), checker.base_type(type)
 	if src_base.kind == .Type_BitField &&
-	   (checker.is_type_integer(dst_base) || checker.are_types_identical(src_base.BitField.backing_type, dst_base)) {
+	   (checker.is_type_integer(dst_base) ||
+			   checker.are_types_identical(
+				   src_base.BitField.backing_type,
+				   dst_base,
+			   )) {
 		backing := lb_emit_transmute(p, value, src_base.BitField.backing_type)
 		return lb_emit_conv(p, backing, type)
 	}
 	if dst_base.kind == .Type_BitField &&
-	   (checker.is_type_integer(src_base) || checker.are_types_identical(dst_base.BitField.backing_type, src_base)) {
+	   (checker.is_type_integer(src_base) ||
+			   checker.are_types_identical(
+				   dst_base.BitField.backing_type,
+				   src_base,
+			   )) {
 		backing := lb_emit_conv(p, value, dst_base.BitField.backing_type)
 		return lb_emit_transmute(p, backing, type)
 	}
@@ -1369,7 +1412,8 @@ lb_emit_conv :: proc(p: ^lbProcedure, value: lbValue, type: ^Type) -> lbValue {
 		sel.index.allocator = checker.temporary_allocator()
 		if checker.lookup_subtype_polymorphic_selection(type, value.type, &sel) {
 			assert(sel.entity != nil)
-			base := value if checker.is_type_pointer(value.type) else lb_address_from_load_or_generate_local(p, value)
+			base :=
+				value if checker.is_type_pointer(value.type) else lb_address_from_load_or_generate_local(p, value)
 			field := lb_emit_deep_field_gep(p, base, sel)
 			if !checker.are_types_identical(field.type, type) {
 				field = lb_emit_load_ptr(p, field)
@@ -1380,7 +1424,8 @@ lb_emit_conv :: proc(p: ^lbProcedure, value: lbValue, type: ^Type) -> lbValue {
 	}
 	src_wide := checker.is_type_integer_128bit(src)
 	dst_wide := checker.is_type_integer_128bit(dst)
-	if (lb_type_is_address(src) && !src_wide) || (lb_type_is_address(dst) && !dst_wide) {
+	if (lb_type_is_address(src) && !src_wide) ||
+	   (lb_type_is_address(dst) && !dst_wide) {
 		return lb_conv_aggregate(p, value, type)
 	}
 
@@ -1757,7 +1802,10 @@ lb_add_local_aligned :: proc(
 		// Individually aligned addresses create long-lived register ranges.
 		if p.frame_local == 0 {
 			p.frame_local = bac.add_local(&p.ir, "frame", p.root_mem)
-			p.frame_base = lb_retain(p, aligned_local_address(p, "frame", p.frame_local, 16))
+			p.frame_base = lb_retain(
+				p,
+				aligned_local_address(p, "frame", p.frame_local, 16),
+			)
 		}
 		offset := (p.frame_size + alignment - 1) & -alignment
 		p.frame_size = offset + size
@@ -1995,7 +2043,18 @@ lb_emit_store :: proc(p: ^lbProcedure, addr: lbAddr, value: lbValue) {
 		// A scalar zero store can be incorrectly discarded across a memory fork.
 		byte := lb_const_int(p, checker.t_u8, 0)
 		count := lb_const_int(p, checker.t_int, size)
-		b.mem = lb_retain(p, bac.add_set(&p.ir, "zero", b.ctrl, b.mem, addr.node, byte.node, count.node))
+		b.mem = lb_retain(
+			p,
+			bac.add_set(
+				&p.ir,
+				"zero",
+				b.ctrl,
+				b.mem,
+				addr.node,
+				byte.node,
+				count.node,
+			),
+		)
 		return
 	}
 	b.mem = lb_retain(
@@ -2009,9 +2068,11 @@ lb_emit_store_writes_every_byte :: proc(
 	type: ^Type,
 	value: lbValue,
 ) -> bool {
-	return value.node != 0 &&
-	       (value.static_value == nil || !value.static_value.is_undef) &&
-	       checker.are_types_identical(type, value.type)
+	return(
+		value.node != 0 &&
+		(value.static_value == nil || !value.static_value.is_undef) &&
+		checker.are_types_identical(type, value.type) \
+	)
 }
 
 lb_emit_call :: proc(
@@ -2110,7 +2171,10 @@ lb_emit_proc_code :: proc(
 	context_clobbers: [dynamic; 16]bac.Reg
 	append(&context_clobbers, ..sysv.caller_saved[amd64.RK_GENERAL])
 	append(&context_clobbers, amd64.R13)
-	clobbers := [2][]bac.Reg{context_clobbers[:], sysv.caller_saved[amd64.RK_VECTOR]}
+	clobbers := [2][]bac.Reg {
+		context_clobbers[:],
+		sysv.caller_saved[amd64.RK_VECTOR],
+	}
 
 	swiftself := sysv
 	swiftself.args = args[:]
@@ -2127,10 +2191,7 @@ lb_emit_proc_code :: proc(
 			buf = buf,
 			regalloc_mode = mode,
 			param_specs = p.params,
-			lib_calls = {
-				copy = {id = ELF_MEMMOVE_ID},
-				set  = {id = ELF_MEMSET_ID},
-			},
+			lib_calls = {copy = {id = ELF_MEMMOVE_ID}, set = {id = ELF_MEMSET_ID}},
 		},
 	)
 }

@@ -1,7 +1,7 @@
 package backend
 
-import "../vendored/odin-son/bac/ssa"
 import "../checker"
+import "../vendored/odin-son/bac/ssa"
 import "base:runtime"
 import "core:fmt"
 import "core:sync"
@@ -268,7 +268,7 @@ lb_create_dummy_procedure :: proc(
 			p.is_foreign = false
 			p.type = type
 			p.value.type = type
-		p.abi_function_type^ = lb_abi_function_type(type, m.allocator, m)
+			p.abi_function_type^ = lb_abi_function_type(type, m.allocator, m)
 			m.elf_procs[p.value.id].binding = .Local
 			checker.string_map_set(&m.members, link_name, p.value)
 		}
@@ -639,7 +639,8 @@ lb_build_builtin_simd_proc :: proc(
 	builtin_id: checker.BuiltinProcId,
 ) -> lbValue {
 	args := expr.CallExpr.args
-	if builtin_id == .BuiltinProc_simd_extract || builtin_id == .BuiltinProc_simd_replace {
+	if builtin_id == .BuiltinProc_simd_extract ||
+	   builtin_id == .BuiltinProc_simd_replace {
 		vector := lb_build_expr(p, args[0])
 		if lb_builtin_path_ended(p) do return {}
 		vector = lb_snapshot_value(p, vector)
@@ -650,7 +651,13 @@ lb_build_builtin_simd_proc :: proc(
 		}
 		elem := lb_build_expr(p, args[2])
 		if lb_builtin_path_ended(p) do return {}
-		return lb_emit_simd_insert_element(p, vector, elem, index, checker.ast_token(expr).pos)
+		return lb_emit_simd_insert_element(
+			p,
+			vector,
+			elem,
+			index,
+			checker.ast_token(expr).pos,
+		)
 	}
 
 	@(static, rodata)
@@ -676,18 +683,18 @@ lb_build_builtin_simd_proc :: proc(
 
 	@(static, rodata)
 	lane_ops := #partial [checker.BuiltinProcId]checker.TokenKind {
-		.BuiltinProc_simd_lanes_eq   = .Token_CmpEq,
-		.BuiltinProc_simd_lanes_ne   = .Token_NotEq,
-		.BuiltinProc_simd_lanes_lt   = .Token_Lt,
-		.BuiltinProc_simd_lanes_le   = .Token_LtEq,
-		.BuiltinProc_simd_lanes_gt   = .Token_Gt,
-		.BuiltinProc_simd_lanes_ge   = .Token_GtEq,
+		.BuiltinProc_simd_lanes_eq          = .Token_CmpEq,
+		.BuiltinProc_simd_lanes_ne          = .Token_NotEq,
+		.BuiltinProc_simd_lanes_lt          = .Token_Lt,
+		.BuiltinProc_simd_lanes_le          = .Token_LtEq,
+		.BuiltinProc_simd_lanes_gt          = .Token_Gt,
+		.BuiltinProc_simd_lanes_ge          = .Token_GtEq,
 		.BuiltinProc_simd_reduce_add_bisect = .Token_Add,
 		.BuiltinProc_simd_reduce_mul_bisect = .Token_Mul,
-		.BuiltinProc_simd_reduce_and = .Token_And,
-		.BuiltinProc_simd_reduce_or  = .Token_Or,
-		.BuiltinProc_simd_reduce_min = .Token_Lt,
-		.BuiltinProc_simd_reduce_max = .Token_Gt,
+		.BuiltinProc_simd_reduce_and        = .Token_And,
+		.BuiltinProc_simd_reduce_or         = .Token_Or,
+		.BuiltinProc_simd_reduce_min        = .Token_Lt,
+		.BuiltinProc_simd_reduce_max        = .Token_Gt,
 	}
 	op = lane_ops[builtin_id]
 	is_select := builtin_id == .BuiltinProc_simd_select
@@ -731,9 +738,17 @@ lb_build_builtin_simd_proc :: proc(
 		result := lb_const_int(p, checker.t_u64, 0)
 		one := lb_const_int(p, checker.t_u64, 1)
 		for i in 0 ..< count {
-			lane := lb_emit_int_cast_unsigned_bits(p, load_lane(p, ptrs[0], elems[0], i), checker.t_u64)
+			lane := lb_emit_int_cast_unsigned_bits(
+				p,
+				load_lane(p, ptrs[0], elems[0], i),
+				checker.t_u64,
+			)
 			if is_msbs {
-				lane = lb_emit_int_lshr_bits(p, lane, u64(8 * checker.type_size_of(elems[0]) - 1))
+				lane = lb_emit_int_lshr_bits(
+					p,
+					lane,
+					u64(8 * checker.type_size_of(elems[0]) - 1),
+				)
 			}
 			bit := lb_emit_binop(p, .And, lane, one)
 			bit = lb_emit_binop(p, .Shl, bit, lb_const_int(p, checker.t_u64, i))
@@ -850,8 +865,22 @@ lb_build_builtin_proc :: proc(
 			for file, i in cache.files {
 				offset := i * stride
 				file_name := checker.filename_without_directory(file.path)
-				lb_data_write_string(m, &backing, offset + name_offset, transmute([]u8)file_name, checker.t_u8, false)
-				lb_data_write_string(m, &backing, offset + data_offset, transmute([]u8)file.data, checker.t_u8, false)
+				lb_data_write_string(
+					m,
+					&backing,
+					offset + name_offset,
+					transmute([]u8)file_name,
+					checker.t_u8,
+					false,
+				)
+				lb_data_write_string(
+					m,
+					&backing,
+					offset + data_offset,
+					transmute([]u8)file.data,
+					checker.t_u8,
+					false,
+				)
 			}
 			array := lb_data_declare(m, array_type)
 			lb_data_set_image(m, array, backing)

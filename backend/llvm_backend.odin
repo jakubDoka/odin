@@ -2007,7 +2007,8 @@ lb_generate_procedure :: proc(m: ^lbModule, p: ^lbProcedure) {
 	// Build Procedure
 	if p.body != nil {
 		lb_begin_procedure_body(p)
-		if p.entity != nil && p.entity.pkg == m.info.runtime_package &&
+		if p.entity != nil &&
+		   p.entity.pkg == m.info.runtime_package &&
 		   p.entity.token.string == "cstring_len" {
 			// The runtime's optimized scan requires volatile loads.
 			arg := p.raw_input_parameters[0]
@@ -2018,12 +2019,21 @@ lb_generate_procedure :: proc(m: ^lbModule, p: ^lbProcedure) {
 			lb_emit_return(p, lb_const_int(p, checker.t_int, 0))
 			lb_start_block(p, non_nil)
 			args := [1]lbValue{arg}
-			lb_emit_return(p, lb_emit_c_scalar_call(p, "strlen", args[:], checker.t_int))
-		} else if p.entity != nil && p.entity.Procedure.has_instrumentation &&
+			lb_emit_return(
+				p,
+				lb_emit_c_scalar_call(p, "strlen", args[:], checker.t_int),
+			)
+		} else if p.entity != nil &&
+		   p.entity.Procedure.has_instrumentation &&
 		   m.info.instrumentation_enter_entity != nil &&
 		   m.info.instrumentation_exit_entity != nil {
 			// The callbacks take the caller's return address.
-			lb_emit_unsupported(p, .Return_Address, p.entity.token.pos, "procedure instrumentation")
+			lb_emit_unsupported(
+				p,
+				.Return_Address,
+				p.entity.token.pos,
+				"procedure instrumentation",
+			)
 		} else {
 			lb_build_stmt(p, p.body)
 		}

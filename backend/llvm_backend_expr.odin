@@ -1,7 +1,7 @@
 package backend
 
-import "../vendored/odin-son/bac"
 import "../checker"
+import "../vendored/odin-son/bac"
 import "core:fmt"
 import math_bits "core:math/bits"
 import "core:slice"
@@ -901,7 +901,13 @@ lb_fixed_point_wide :: proc(
 	assert(rhs.type == type)
 	width := 8 * checker.type_size_of(type)
 	if width > 64 {
-		return lb_emit_unsupported_value(p, .Builtin, {}, type, "128-bit fixed-point requires a 256-bit intermediate")
+		return lb_emit_unsupported_value(
+			p,
+			.Builtin,
+			{},
+			type,
+			"128-bit fixed-point requires a 256-bit intermediate",
+		)
 	}
 	amount, constant := lb_immediate_integer(p, scale)
 	assert(constant && amount >= 0 && amount <= width - i64(is_signed))
@@ -924,7 +930,12 @@ lb_fixed_point_wide :: proc(
 			zero := lb_emit_conv(p, lb_const_int(p, type, 0), wide)
 			negative := lb_emit_comp(p, .Token_Lt, sign, zero)
 			nonzero := lb_emit_compare_zero(p, .Ne, remainder)
-		down := lb_emit_binop(p, .And, lb_emit_conv(p, negative, nonzero.type), nonzero)
+			down := lb_emit_binop(
+				p,
+				.And,
+				lb_emit_conv(p, negative, nonzero.type),
+				nonzero,
+			)
 			q = lb_emit_arith(p, .Token_Sub, q, lb_emit_conv(p, down, wide), wide)
 		}
 	}
@@ -950,7 +961,13 @@ lb_integer_division_fixed_point_intrinsics :: proc(
 ) -> lbValue {
 	assert(lhs.type == rhs.type)
 	if checker.type_size_of(lhs.type) > 8 {
-		return lb_emit_unsupported_value(p, .Builtin, {}, lhs.type, "128-bit fixed-point requires a 256-bit intermediate")
+		return lb_emit_unsupported_value(
+			p,
+			.Builtin,
+			{},
+			lhs.type,
+			"128-bit fixed-point requires a 256-bit intermediate",
+		)
 	}
 	nonzero := lb_emit_compare_zero(p, .Ne, rhs)
 	behaviour := lb_check_for_integer_division_by_zero_behaviour(p)
@@ -963,13 +980,25 @@ lb_integer_division_fixed_point_intrinsics :: proc(
 		lb_start_block(p, safe)
 	}
 	divisor := lb_scalar_select(p, nonzero, rhs, lb_const_int(p, rhs.type, 1))
-	result := lb_fixed_point_wide(p, lhs, divisor, scale, !checker.is_type_unsigned(platform_type), is_sat, true)
+	result := lb_fixed_point_wide(
+		p,
+		lhs,
+		divisor,
+		scale,
+		!checker.is_type_unsigned(platform_type),
+		is_sat,
+		true,
+	)
 	fallback: lbValue
 	switch behaviour {
-	case .IntegerDivisionByZero_Trap: return result
-	case .IntegerDivisionByZero_Self: fallback = lhs
-	case .IntegerDivisionByZero_Zero: fallback = lb_const_int(p, rhs.type, 0)
-	case .IntegerDivisionByZero_AllBits: fallback = lb_emit_int_all_ones(p, rhs.type)
+	case .IntegerDivisionByZero_Trap:
+		return result
+	case .IntegerDivisionByZero_Self:
+		fallback = lhs
+	case .IntegerDivisionByZero_Zero:
+		fallback = lb_const_int(p, rhs.type, 0)
+	case .IntegerDivisionByZero_AllBits:
+		fallback = lb_emit_int_all_ones(p, rhs.type)
 	}
 	return lb_scalar_select(p, nonzero, result, fallback)
 }
@@ -1084,7 +1113,12 @@ lb_integer_modulo :: proc(
 				return lb_emit_integer_divrem_raw(p, .U_Rem, lhs, rhs)
 			} else {
 				// min(Integer_Type) % -1 is 0, matching the constant folder, and must not trap
-				return lb_emit_integer_divrem_raw(p, .Rem, lhs, lb_srem_safe_divisor(p, rhs))
+				return lb_emit_integer_divrem_raw(
+					p,
+					.Rem,
+					lhs,
+					lb_srem_safe_divisor(p, rhs),
+				)
 			}
 		}
 	}
@@ -5181,7 +5215,7 @@ lb_struct_lit_consts :: proc(
 	}
 	return {
 		value = lb_materialize_static_value(p, value),
-		kind  = .lbStructLitConsts_Whole,
+		kind = .lbStructLitConsts_Whole,
 	}
 }
 

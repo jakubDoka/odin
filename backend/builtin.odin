@@ -1,9 +1,9 @@
 package backend
 
+import "../checker"
 import "../vendored/odin-son/bac"
 import "../vendored/odin-son/bac/amd64"
 import "../vendored/odin-son/bac/ssa"
-import "../checker"
 
 lb_builtin_unsigned_type :: proc(size: i64) -> ^Type {
 	return checker.t_u128 if size == 16 else lb_scalar_bits_type(size)

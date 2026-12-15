@@ -288,7 +288,12 @@ lb_seal_blocks :: proc(p: ^lbProcedure) {
 		back_edges := group_edges(ir, b, back[:])
 
 		if b.is_loop {
-			bac.set_input(ir, b.head, 0, merge_control(ir, forward_edges, "loop.entry"))
+			bac.set_input(
+				ir,
+				b.head,
+				0,
+				merge_control(ir, forward_edges, "loop.entry"),
+			)
 			if len(back_edges) != 0 {
 				bac.connect(ir, b.head, merge_control(ir, back_edges, "loop.back"))
 			} else {
@@ -301,7 +306,16 @@ lb_seal_blocks :: proc(p: ^lbProcedure) {
 			if len(forward_edges) == 1 do append(&collapse, b.head)
 		}
 
-		wire_phi(ir, b.memory, nil, b, forward_edges, back_edges, &collapse, &final_phis)
+		wire_phi(
+			ir,
+			b.memory,
+			nil,
+			b,
+			forward_edges,
+			back_edges,
+			&collapse,
+			&final_phis,
+		)
 		for phi in b.phis {
 			wire_phi(
 				ir,
@@ -402,12 +416,23 @@ lb_seal_blocks :: proc(p: ^lbProcedure) {
 			slot := lb_add_local(p, "wide.phi", phi.value.type)
 			for edge in block.incoming {
 				if !edge.enabled || !edge.from.visited do continue
-				store := ssa.add_store(ir, "phi.store", edge.ctrl, edge.mem, slot.node, edge_value(edge, phi))
+				store := ssa.add_store(
+					ir,
+					"phi.store",
+					edge.ctrl,
+					edge.mem,
+					slot.node,
+					edge_value(edge, phi),
+				)
 				edge.mem = lb_retain(p, store)
 			}
 			load := ssa.add_load(
-				ir, "phi.load", lb_scalar_dt(phi.value.type),
-				block.head, block.memory, slot.node,
+				ir,
+				"phi.load",
+				lb_scalar_dt(phi.value.type),
+				block.head,
+				block.memory,
+				slot.node,
 			)
 			append(rewrites, {phi.value.node, load})
 			phi.value.node = lb_retain(p, load)
@@ -415,7 +440,11 @@ lb_seal_blocks :: proc(p: ^lbProcedure) {
 		clear(&block.phis)
 	}
 
-	group_edges :: proc(ir: ^bac.Proc, block: ^lbBlock, edges: []^lbEdge) -> []^lbEdge {
+	group_edges :: proc(
+		ir: ^bac.Proc,
+		block: ^lbBlock,
+		edges: []^lbEdge,
+	) -> []^lbEdge {
 		// bac's allocator indexes phi uses with signed eight-bit arithmetic.
 		MAX_INPUTS :: 64
 		edges := edges
@@ -430,7 +459,10 @@ lb_seal_blocks :: proc(p: ^lbProcedure) {
 				group.mem = merge_value(ir, ctrl, part, nil)
 				for phi in block.phis {
 					value := merge_value(ir, ctrl, part, phi)
-					phi.incoming[group] = {node = value, type = phi.value.type}
+					phi.incoming[group] = {
+						node = value,
+						type = phi.value.type,
+					}
 				}
 			}
 			edges = groups

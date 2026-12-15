@@ -1,7 +1,7 @@
 package backend
 
-import "../vendored/odin-son/bac"
 import "../checker"
+import "../vendored/odin-son/bac"
 import "core:fmt"
 import "core:math/big"
 import "core:strings"
@@ -880,7 +880,14 @@ lb_write_compound :: proc(
 			}
 			tav := checker.type_and_value_of_expr(elem)
 			if tav.value.kind != .ExactValue_Invalid {
-				lb_write_exact(m, image, offset + 8 * index, fields[index], tav.value, cc)
+				lb_write_exact(
+					m,
+					image,
+					offset + 8 * index,
+					fields[index],
+					tav.value,
+					cc,
+				)
 			}
 		}
 		return

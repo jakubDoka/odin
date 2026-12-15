@@ -1,7 +1,7 @@
 package backend
 
-import "../vendored/odin-son/utils/arna"
 import "../checker"
+import "../vendored/odin-son/utils/arna"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -67,7 +67,11 @@ build_object :: proc(
 	object := emit_elf(m.elf_procs[:], m.elf_data[:])
 	dir := path[:strings.last_index_byte(path, '/') + 1]
 	if dir == "" do dir = "."
-	staging, dir_err := os.make_directory_temp(dir, ".odinc2-obj-*", context.allocator)
+	staging, dir_err := os.make_directory_temp(
+		dir,
+		".odinc2-obj-*",
+		context.allocator,
+	)
 	if dir_err != nil {
 		fmt.eprintf("Could not stage %s: %v\n", path, dir_err)
 		return false

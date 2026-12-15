@@ -1,7 +1,7 @@
 package backend
 
-import "../vendored/odin-son/bac"
 import "../checker"
+import "../vendored/odin-son/bac"
 import "base:runtime"
 import "core:fmt"
 import "core:slice"
@@ -190,7 +190,12 @@ lb_emit_float_minmax :: proc(
 	x_valid := lb_emit_comp(p, .Token_CmpEq, x, x)
 	y_nan := lb_emit_comp(p, .Token_NotEq, y, y)
 	ordered := lb_emit_comp(p, pred, x, y)
-	prefer_x := lb_emit_binop(p, .Or, ordered, lb_emit_binop(p, .And, x_valid, y_nan))
+	prefer_x := lb_emit_binop(
+		p,
+		.Or,
+		ordered,
+		lb_emit_binop(p, .And, x_valid, y_nan),
+	)
 	return lb_emit_select(p, prefer_x, x, y)
 }
 
@@ -1745,7 +1750,9 @@ lb_emit_array_epi_module :: proc(
 	if array.kind == .Type_FixedCapacityDynamicArray {
 		elem := array.FixedCapacityDynamicArray.elem
 		return lb_static_ptr_add(
-			m, s, checker.alloc_type_pointer(elem),
+			m,
+			s,
+			checker.alloc_type_pointer(elem),
 			i64(index) * checker.type_size_of(elem),
 		)
 	}
@@ -1790,7 +1797,9 @@ lb_const_ptr_offset :: proc(
 	ptr: lbValue,
 	index: lbValue,
 ) -> lbValue {
-	assert(index.static_value != nil && len(index.static_value.image.relocs) == 0)
+	assert(
+		index.static_value != nil && len(index.static_value.image.relocs) == 0,
+	)
 	bits := lb_data_read_bits(index.static_value.image.bytes)
 	width := uint(8 * len(index.static_value.image.bytes))
 	assert(width > 0 && width <= 64)
@@ -2245,7 +2254,8 @@ lb_emit_mul_add :: proc(
 	c: lbValue,
 	t: ^Type,
 ) -> lbValue {
-	a, b, c := lb_emit_conv(p, a, t), lb_emit_conv(p, b, t), lb_emit_conv(p, c, t)
+	a, b, c :=
+		lb_emit_conv(p, a, t), lb_emit_conv(p, b, t), lb_emit_conv(p, c, t)
 	// NOTE: using the intrinsic when not supported causes slow codegen (See #2928).
 	if checker.is_type_float(t) &&
 	   checker.type_size_of(t) >= 4 &&

@@ -1,10 +1,10 @@
 package checker
 
+import odin_parser "../parser"
 import "core:fmt"
 import "core:math/bits"
 import "core:mem"
 import odin_ast "core:odin/ast"
-import odin_parser "../parser"
 import odin_tokenizer "core:odin/tokenizer"
 import "core:os"
 import "core:strings"

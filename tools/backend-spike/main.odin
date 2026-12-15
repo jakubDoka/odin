@@ -1,9 +1,9 @@
 package backend_spike
 
-import "../../vendored/odin-son/bac"
-import "../../vendored/odin-son/utils/arna"
 import "../../backend"
 import "../../checker"
+import "../../vendored/odin-son/bac"
+import "../../vendored/odin-son/utils/arna"
 import "core:fmt"
 import "core:mem"
 import "core:os"

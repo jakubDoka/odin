@@ -1,7 +1,7 @@
 package backend
 
-import "../vendored/odin-son/bac"
 import ck "../checker"
+import "../vendored/odin-son/bac"
 import "base:runtime"
 
 lbAddrKind :: enum i32 {
