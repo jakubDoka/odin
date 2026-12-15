@@ -1,0 +1,840 @@
+package backend
+
+import "../../bac"
+import "../../bac/amd64"
+import "../../bac/ssa"
+import "../../utils/arna"
+import "../checker"
+import "core:mem"
+import "core:slice"
+
+LB_AMD64_SWIFTSELF_CC :: len(amd64.CC_TABLE)
+
+lbFunctionType :: struct {
+	args:        []lbAbiValue,
+	result:      lbAbiValue,
+	ccid:        u32,
+	has_context: bool,
+	is_foreign:  bool,
+	diverging:   bool,
+	unsupported: Maybe(lbUnsupportedFeature),
+}
+
+lbAbiValue :: struct {
+	type:    ^Type,
+	kind:    enum {
+		Ignore,
+		Scalar,
+		Coerce,
+		Pointer,
+		Stack,
+	},
+	pieces:  [dynamic; 2]lbAbiPiece,
+	spilled: bool,
+}
+
+lbAbiPiece :: struct {
+	dt:     bac.Node_Datatype,
+	offset: int,
+}
+
+lbAbiClass :: enum {
+	None,
+	F32,
+	F64,
+	Integer,
+}
+
+lb_abi_classify :: proc(
+	type: ^Type,
+	is_foreign: bool,
+) -> (
+	value: lbAbiValue,
+	ok: bool,
+) {
+	value.type = type
+	if type == nil do return value, true
+
+	size := int(checker.type_size_of(type))
+	if size == 0 do return value, true
+
+	dt, scalar := lb_abi_scalar_type(type)
+	if scalar {
+		if is_foreign && checker.is_type_float(type) && size == 2 do return
+		value.kind = .Scalar
+		append(&value.pieces, lbAbiPiece{dt, 0})
+		return value, true
+	}
+
+	value.kind = .Stack
+	if size > 16 {
+		// Native vectors may have a register ABI even when aggregates of this size do not.
+		return value, !is_foreign || !lb_abi_has_wide_vector(type)
+	}
+	classes: [2]lbAbiClass
+	in_registers, supported := lb_abi_classify_fields(
+		type,
+		&classes,
+		0,
+		is_foreign,
+	)
+	if !supported do return
+	if !in_registers do return value, true
+
+	value.kind = .Coerce
+	for class, i in classes {
+		#partial switch class {
+		case .F32:
+			append(&value.pieces, lbAbiPiece{.F32, i * 8})
+		case .F64:
+			append(&value.pieces, lbAbiPiece{.F64, i * 8})
+		case .Integer:
+			append(&value.pieces, lbAbiPiece{.I64, i * 8})
+		}
+	}
+	if len(value.pieces) == 0 do value.kind = .Ignore
+	return value, true
+}
+
+lb_abi_scalar_type :: proc(type: ^Type) -> (bac.Node_Datatype, bool) {
+	t := checker.base_type(type)
+	#partial switch t.kind {
+	case .Type_Pointer, .Type_MultiPointer, .Type_Proc:
+		return .I64, true
+	case .Type_Enum:
+		return lb_abi_scalar_type(t.Enum.base_type)
+	case .Type_BitSet:
+		size := checker.type_size_of(t)
+		if size > 0 && size <= 8 do return lb_abi_integer_dt(int(size)), true
+	case .Type_Basic:
+		size := int(checker.type_size_of(t))
+		if checker.is_type_float(t) {
+			switch size {
+			case 2:
+				return .I16, true
+			case 4:
+				return .F32, true
+			case 8:
+				return .F64, true
+			}
+		}
+		#partial switch t.Basic.kind {
+		case .Basic_rawptr, .Basic_cstring, .Basic_cstring16, .Basic_typeid:
+			return .I64, true
+		}
+		if size <= 8 &&
+		   (checker.is_type_integer(t) || checker.is_type_boolean(t)) {
+			return lb_abi_integer_dt(size), true
+		}
+	}
+	return .Void, false
+}
+
+lb_abi_integer_dt :: proc(size: int) -> bac.Node_Datatype {
+	assert(size == 1 || size == 2 || size == 4 || size == 8)
+	@(static, rodata)
+	datatype := [9]bac.Node_Datatype {
+		1 = .I8,
+		2 = .I16,
+		4 = .I32,
+		8 = .I64,
+	}
+	return datatype[size]
+}
+
+// SysV's source walk (llvm_abi.cpp:1662–1819) must ignore layout padding.
+lb_abi_classify_fields :: proc(
+	type: ^Type,
+	classes: ^[2]lbAbiClass,
+	offset: int,
+	is_foreign: bool,
+) -> (
+	in_registers, supported: bool,
+) {
+	t := checker.base_type(type)
+	size := int(checker.type_size_of(t))
+	if size == 0 do return true, true
+	if offset % int(checker.type_align_of(t)) != 0 do return false, true
+
+	#partial switch t.kind {
+	case .Type_Struct, .Type_Tuple:
+		fields :=
+			t.Struct.fields if t.kind == .Type_Struct else t.Tuple.variables[:]
+		in_registers, supported = true, true
+		for _, i in fields {
+			field_type: ^Type
+			field_offset := checker.type_offset_of(t, i64(i), &field_type)
+			reg, ok := lb_abi_classify_fields(
+				field_type,
+				classes,
+				offset + int(field_offset),
+				is_foreign,
+			)
+			in_registers &= reg
+			supported &= ok
+		}
+		return
+	case .Type_Array,
+	     .Type_EnumeratedArray,
+	     .Type_Matrix,
+	     .Type_FixedCapacityDynamicArray:
+		elem := checker.base_array_type(t)
+		count: i64
+		#partial switch t.kind {
+		case .Type_Matrix:
+			count = checker.matrix_type_total_internal_elems(t)
+		case .Type_FixedCapacityDynamicArray:
+			count = t.FixedCapacityDynamicArray.capacity
+			len_offset := checker.type_offset_of(t, 1)
+			classes[(offset + int(len_offset)) / 8] = .Integer
+		case:
+			count = checker.get_array_type_count(t)
+		}
+		stride := checker.type_size_of(elem)
+		in_registers, supported = true, true
+		for i in 0 ..< count {
+			reg, ok := lb_abi_classify_fields(
+				elem,
+				classes,
+				offset + int(i * stride),
+				is_foreign,
+			)
+			in_registers &= reg
+			supported &= ok
+		}
+		return
+	case .Type_Union:
+		// Tagged union payloads in the pinned lowering are opaque byte storage.
+		// A tagless single-variant union uses the variant's representation.
+		if checker.union_tag_size(t) == 0 && len(t.Union.variants) == 1 {
+			return lb_abi_classify_fields(
+				t.Union.variants[0],
+				classes,
+				offset,
+				is_foreign,
+			)
+		}
+	case .Type_SimdVector:
+		if is_foreign && size > 8 do return false, false
+		if is_foreign && size == 8 {
+			classes[offset / 8] = max(classes[offset / 8], .F64)
+			return true, true
+		}
+	case .Type_Basic:
+		class: lbAbiClass
+		if checker.is_type_float(t) {
+			switch size {
+			case 2:
+				if is_foreign do return false, false
+			case 4:
+				class = .F32 if offset % 8 == 0 else .F64
+			case 8:
+				class = .F64
+			}
+		} else if checker.is_type_complex(t) || checker.is_type_quaternion(t) {
+			#partial switch t.Basic.kind {
+			case .Basic_complex32, .Basic_quaternion64:
+				if is_foreign do return false, false
+			case .Basic_complex64,
+			     .Basic_complex128,
+			     .Basic_quaternion128,
+			     .Basic_quaternion256:
+				class = .F64
+			case:
+				unreachable()
+			}
+		}
+		if class != .None {
+			for word in offset / 8 ..= (offset + size - 1) / 8 {
+				classes[word] = max(classes[word], class)
+			}
+			return true, true
+		}
+	}
+	for word in offset / 8 ..= (offset + size - 1) / 8 do classes[word] = .Integer
+	return true, true
+}
+
+lb_abi_has_wide_vector :: proc(type: ^Type) -> bool {
+	t := checker.base_type(type)
+	#partial switch t.kind {
+	case .Type_SimdVector:
+		return checker.type_size_of(t) > 8
+	case .Type_Struct:
+		for field in t.Struct.fields {
+			if lb_abi_has_wide_vector(field.type) do return true
+		}
+	case .Type_Array:
+		return t.Array.count > 0 && lb_abi_has_wide_vector(t.Array.elem)
+	case .Type_EnumeratedArray:
+		return(
+			t.EnumeratedArray.count > 0 &&
+			lb_abi_has_wide_vector(t.EnumeratedArray.elem) \
+		)
+	}
+	return false
+}
+
+lb_abi_function_type :: proc(
+	type: ^Type,
+	allocator: mem.Allocator,
+	m: ^lbModule = nil,
+) -> lbFunctionType {
+	pt := &checker.base_type(type).Proc
+	ft := lbFunctionType {
+		ccid        = amd64.AMD64_SYSTEMV_CC,
+		has_context = pt.calling_convention == .ProcCC_Odin,
+		is_foreign  = !checker.is_calling_convention_odin(pt.calling_convention),
+		diverging   = pt.diverging,
+	}
+	if ft.has_context && m != nil && m.gen != nil && m.gen.odin_swiftself {
+		ft.ccid = LB_AMD64_SWIFTSELF_CC
+	}
+	#partial switch pt.calling_convention {
+	case .ProcCC_Odin,
+	     .ProcCC_Contextless,
+	     .ProcCC_CDecl,
+	     .ProcCC_SysV,
+	     .ProcCC_None:
+	case .ProcCC_Naked:
+		ft.unsupported = .Naked_Procedure
+	case:
+		ft.unsupported = .Foreign_ABI
+	}
+	if pt.c_vararg do ft.unsupported = .C_Varargs
+
+	result, ok := lb_abi_classify(
+		checker.reduce_tuple_to_single_type(pt.results),
+		ft.is_foreign,
+	)
+	if !ok && ft.unsupported == nil do ft.unsupported = lb_abi_unsupported_type(result.type)
+	if result.kind == .Stack do result.kind = .Pointer
+	ft.result = result
+
+	used: [2]int
+	if result.kind == .Pointer do used[amd64.RK_GENERAL] += 1
+	if pt.params != nil {
+		ft.args = make([]lbAbiValue, len(pt.params.Tuple.variables), allocator)
+		for e, i in pt.params.Tuple.variables {
+			if e.kind != .Entity_Variable || (e.flags & checker.EntityFlag_CVarArg) != 0 do continue
+
+			arg, supported := lb_abi_classify(e.type, ft.is_foreign)
+			if (e.flags & checker.EntityFlag_ByPtr) != 0 ||
+			   (!ft.is_foreign && arg.kind == .Stack) {
+				arg.kind = .Pointer
+				arg.pieces = {{.I64, 0}}
+				supported = true
+			}
+			lb_abi_assign_registers(&arg, &used, ft.is_foreign)
+			if ft.unsupported == nil {
+				if !supported do ft.unsupported = lb_abi_unsupported_type(e.type)
+				else if arg.kind == .Stack && checker.type_align_of(e.type) > 16 do ft.unsupported = .Foreign_ABI
+			}
+			ft.args[i] = arg
+		}
+	}
+	return ft
+}
+
+lb_abi_unsupported_type :: proc(type: ^Type) -> lbUnsupportedFeature {
+	if checker.is_type_float(type) && checker.type_size_of(type) == 2 do return .Foreign_F16
+	return .Foreign_ABI
+}
+
+lb_abi_assign_registers :: proc(
+	arg: ^lbAbiValue,
+	used: ^[2]int,
+	is_foreign: bool,
+) {
+	cc := &amd64.CC_TABLE[amd64.AMD64_SYSTEMV_CC]
+	trial := used^
+	for part in arg.pieces {
+		class := amd64.SPEC.datatype_to_reg_kind[part.dt]
+		trial[class] += 1
+		arg.spilled |= trial[class] > len(cc.args[class])
+	}
+	if !arg.spilled {
+		used^ = trial
+		return
+	}
+	if arg.kind == .Coerce {
+		arg.kind = .Stack
+		if !is_foreign {
+			arg.kind = .Pointer
+			arg.pieces = {{.I64, 0}}
+			arg.spilled = false
+			lb_abi_assign_registers(arg, used, is_foreign)
+		}
+	}
+}
+
+lb_abi_stack_slot :: proc(type: ^Type, offset: ^int) -> (padding, size: int) {
+	align := clamp(int(checker.type_align_of(type)), 8, 16)
+	padding = mem.align_forward_int(offset^, align) - offset^
+	size = mem.align_forward_int(int(checker.type_size_of(type)), 8)
+	offset^ += padding + size
+	return
+}
+
+lb_abi_param_node :: proc(
+	p: ^lbProcedure,
+	gen: ^ssa.Param_Gen,
+	name: string,
+	dt: bac.Node_Datatype,
+) -> bac.Node_ID {
+	_, node := ssa.arg_gen_next(
+		&p.ir,
+		p.entry.mem,
+		gen,
+		name,
+		{dt = {dt}, scalar = true},
+	)
+	return lb_retain(p, node)
+}
+
+lb_abi_param_stack :: proc(
+	p: ^lbProcedure,
+	gen: ^ssa.Param_Gen,
+	name: string,
+	size: int,
+) -> bac.Node_ID {
+	_, node := ssa.arg_gen_next(
+		&p.ir,
+		p.entry.mem,
+		gen,
+		name,
+		{spilled = true, real_size = size},
+	)
+	return lb_retain(p, node)
+}
+
+lb_abi_local :: proc(p: ^lbProcedure, type: ^Type) -> lbAddr {
+	if _, scalar := lb_abi_scalar_type(type); scalar do return lb_add_local(p, "abi", type)
+	return lb_add_local_generated(p, type, false)
+}
+
+lb_abi_param :: proc(
+	p: ^lbProcedure,
+	gen: ^ssa.Param_Gen,
+	name: string,
+	arg: lbAbiValue,
+	stack_offset: ^int,
+) -> lbValue {
+	type := arg.type
+	switch arg.kind {
+	case .Ignore:
+		if type == nil do return {}
+		return {node = lb_abi_local(p, type).node, type = type, is_address = true}
+	case .Pointer:
+		ptr_type := checker.alloc_type_pointer(type)
+		if !arg.spilled do return {node = lb_abi_param_node(p, gen, name, .I64), type = ptr_type}
+		addr := lb_abi_param_stack(p, gen, name, 8)
+		stack_offset^ += 8
+		return lb_emit_load(p, {node = addr, type = ptr_type})
+	case .Scalar:
+		if !arg.spilled {
+			return {
+				node = lb_abi_param_node(p, gen, name, arg.pieces[0].dt),
+				type = type,
+			}
+		}
+		addr := lb_abi_param_stack(p, gen, name, 8)
+		stack_offset^ += 8
+		return lb_emit_load(p, {node = addr, type = type})
+	case .Coerce:
+		addr := lb_abi_local(p, type)
+		for part in arg.pieces {
+			node := lb_abi_param_node(p, gen, name, part.dt)
+			lb_abi_store_part(p, addr.node, node, arg, part)
+		}
+		return {node = addr.node, type = type, is_address = true}
+	case .Stack:
+		padding, size := lb_abi_stack_slot(type, stack_offset)
+		if padding != 0 do lb_abi_param_stack(p, gen, "abi.pad", padding)
+		addr := lb_abi_param_stack(p, gen, name, size)
+		return {node = addr, type = type, is_address = true}
+	}
+	unreachable()
+}
+
+lb_abi_load_part :: proc(
+	p: ^lbProcedure,
+	value: lbValue,
+	part: lbAbiPiece,
+) -> bac.Node_ID {
+	assert(value.is_address)
+	b := lb_current_block(p)
+	return lb_retain(
+		p,
+		ssa.add_arbitrary_load(
+			&p.ir,
+			b.ctrl,
+			b.mem,
+			value.node,
+			int(checker.type_size_of(value.type)),
+			part.offset,
+			part.dt,
+		),
+	)
+}
+
+lb_abi_store_part :: proc(
+	p: ^lbProcedure,
+	addr, node: bac.Node_ID,
+	arg: lbAbiValue,
+	part: lbAbiPiece,
+) {
+	b := lb_current_block(p)
+	b.mem = lb_retain(
+		p,
+		ssa.add_arbitrary_store(
+			&p.ir,
+			b.ctrl,
+			b.mem,
+			addr,
+			node,
+			int(checker.type_size_of(arg.type)),
+			part.offset,
+			part.dt,
+		),
+	)
+}
+
+lb_abi_extend :: proc(p: ^lbProcedure, value: lbValue) -> lbValue {
+	dt := bac.get_node(&p.ir, value.node).dt
+	if dt != .I8 && dt != .I16 do return value
+	op: bac.Un_Op = .Conv
+	if checker.is_type_unsigned(value.type) || checker.is_type_boolean(value.type) do op = .U_Conv
+	return {
+		node = lb_retain(
+			p,
+			bac.add_un_op(&p.ir, "abi.extend", op, .I32, value.node),
+		),
+		type = checker.t_u32,
+	}
+}
+
+lb_abi_outgoing_slot :: proc(p: ^lbProcedure, size: int) -> bac.Node_ID {
+	slot := bac.add_local(&p.ir, "abi.out", p.ir.entry)
+	bac.set_local_size(&p.ir, slot, i32(size))
+	return lb_retain(p, slot)
+}
+
+lb_abi_call :: proc(
+	p: ^lbProcedure,
+	callee: lbValue,
+	args: []lbValue,
+	sret_dst: ^lbValue,
+) -> lbValue {
+	if p.current == nil || p.current.terminated do return {}
+	assert(callee.node != 0 && !callee.is_address)
+	if p.module != nil do context.allocator = p.module.allocator
+	ft := lb_abi_function_type(callee.type, p.allocator, p.module)
+	if reason, unsupported := ft.unsupported.?; unsupported {
+		return lb_emit_unsupported_value(
+			p,
+			reason,
+			p.curr_token_pos,
+			ft.result.type,
+		)
+	}
+	assert(len(args) == len(ft.args))
+
+	regs := make([dynamic]bac.Node_ID, 3, 4 + 2 * len(args), p.allocator)
+	spills := make([dynamic]bac.Node_ID, 0, len(args), p.allocator)
+	if ft.ccid == LB_AMD64_SWIFTSELF_CC {
+		ctx := lb_find_or_generate_context_ptr(p)
+		if p.current == nil || p.current.terminated do return {}
+		append(&regs, ctx.node)
+	}
+
+	ret := ft.result
+	result: lbValue
+	if ret.kind == .Pointer {
+		addr := p.return_ptr
+		if sret_dst != nil && sret_dst.node != 0 {
+			assert(!sret_dst.is_address)
+			assert(
+				checker.are_types_identical(
+					checker.type_deref(sret_dst.type),
+					ret.type,
+				),
+			)
+		}
+		if sret_dst == nil || sret_dst.node == 0 || sret_dst.node != addr.node {
+			addr = lb_abi_local(p, ret.type)
+		}
+		result = {
+			node       = addr.node,
+			type       = ret.type,
+			is_address = true,
+		}
+		append(&regs, addr.node)
+	}
+
+	stack_offset := 0
+	for arg, i in ft.args {
+		if arg.kind == .Ignore do continue
+
+		value := args[i]
+		if value.type != arg.type {
+			value = lb_emit_conv(p, value, arg.type)
+			if p.current == nil || p.current.terminated do return {}
+		}
+		if arg.kind == .Coerce && !arg.spilled {
+			for part in arg.pieces do append(&regs, lb_abi_load_part(p, value, part))
+			continue
+		}
+		if arg.kind == .Pointer {
+			value = lb_abi_argument_pointer(p, value, arg.type)
+		}
+		if arg.kind == .Stack || arg.spilled {
+			padding, size := lb_abi_stack_slot(value.type, &stack_offset)
+			if padding != 0 do append(&spills, lb_abi_outgoing_slot(p, padding))
+			slot := lb_abi_outgoing_slot(p, size)
+			addr := lb_retain(p, bac.add_local_addr(&p.ir, "abi.out", slot))
+			lb_emit_store(p, {node = addr, type = value.type}, value)
+			append(&spills, slot)
+		} else {
+			if ft.is_foreign && arg.kind == .Scalar {
+				value = lb_abi_extend(p, value)
+			}
+			append(&regs, value.node)
+		}
+	}
+
+	if ft.has_context && ft.ccid == amd64.AMD64_SYSTEMV_CC {
+		ctx := lb_find_or_generate_context_ptr(p)
+		if p.current == nil || p.current.terminated do return {}
+		if lb_abi_context_argument(ft).spilled {
+			slot := lb_abi_outgoing_slot(p, 8)
+			addr := lb_retain(p, bac.add_local_addr(&p.ir, "abi.ctx", slot))
+			lb_emit_store(
+				p,
+				{node = addr, type = checker.t_context_ptr},
+				{node = ctx.node, type = checker.t_context_ptr},
+			)
+			append(&spills, slot)
+		} else {
+			append(&regs, ctx.node)
+		}
+	}
+
+	b := lb_current_block(p)
+	regs[0], regs[1] = b.ctrl, b.mem
+	extra := bac.Call{ccid = ft.ccid}
+	if symbol := bac.get_extra(&p.ir, callee.node, bac.Tup);
+	   bac.get_node(&p.ir, callee.node).itype == .Proc_Addr {
+		extra.cid = symbol.idx
+		extra.imported =
+			p.module != nil && p.module.elf_procs[symbol.idx].binding == .Undefined
+		regs[2] = bac.find_or_create_node(&p.ir, .Sym)
+	} else {
+		append(&regs, callee.node)
+	}
+	append(&regs, ..spills[:])
+	b.ctrl, b.mem = ssa.make_call(&p.ir, regs[:], extra)
+	lb_retain(p, b.mem)
+	if ft.diverging {
+		lb_emit_trap(p)
+		return {}
+	}
+
+	switch ret.kind {
+	case .Ignore:
+		if ret.type != nil do result = {
+			node       = lb_abi_local(p, ret.type).node,
+			type       = ret.type,
+			is_address = true,
+		}
+	case .Scalar:
+		node := ssa.add_call_ret(&p.ir, b.ctrl, ret.pieces[0].dt)
+		result = {
+			node = lb_retain(p, node),
+			type = ret.type,
+		}
+	case .Coerce:
+		addr := lb_abi_local(p, ret.type)
+		for part in ret.pieces {
+			node := ssa.add_call_ret(&p.ir, b.ctrl, part.dt)
+			lb_abi_store_part(p, addr.node, node, ret, part)
+		}
+		result = {
+			node       = addr.node,
+			type       = ret.type,
+			is_address = true,
+		}
+	case .Pointer:
+		if sret_dst != nil && sret_dst.node != 0 && result.node != sret_dst.node {
+			lb_emit_store(p, {node = sret_dst.node, type = ret.type}, result)
+			result.node = sret_dst.node
+		}
+	case .Stack:
+		unreachable()
+	}
+	return result
+}
+
+lb_abi_context_argument :: proc(ft: lbFunctionType) -> lbAbiValue {
+	used: [2]int
+	if ft.result.kind == .Pointer do used[amd64.RK_GENERAL] += 1
+	for arg in ft.args {
+		if arg.spilled || arg.kind == .Stack do continue
+		for part in arg.pieces do used[amd64.SPEC.datatype_to_reg_kind[part.dt]] += 1
+	}
+	arg := lbAbiValue {
+		type = checker.t_context_ptr,
+		kind = .Scalar,
+	}
+	append(&arg.pieces, lbAbiPiece{.I64, 0})
+	lb_abi_assign_registers(&arg, &used, false)
+	return arg
+}
+
+lb_abi_argument_pointer :: proc(
+	p: ^lbProcedure,
+	value: lbValue,
+	type: ^Type,
+) -> lbValue {
+	ptr_type := checker.alloc_type_pointer(type)
+	ptr := lbValue {
+		node = value.node,
+		type = ptr_type,
+	}
+	if value.is_address do return lb_copy_indirect_arg_if_aliased(p, value, ptr)
+	addr := lb_abi_local(p, type)
+	lb_emit_store(p, addr, value)
+	return {node = addr.node, type = ptr_type}
+}
+
+lb_abi_return :: proc(p: ^lbProcedure, value: lbValue) {
+	ret := p.abi_function_type.result
+	results: [dynamic; 2]lbValue
+	switch ret.kind {
+	case .Ignore:
+	case .Scalar:
+		assert(
+			value.type != nil && checker.are_types_identical(value.type, ret.type),
+		)
+		v := value
+		v.type = ret.type
+		if p.abi_function_type.is_foreign do v = lb_abi_extend(p, v)
+		append(&results, v)
+	case .Coerce:
+		for part, i in ret.pieces {
+			append(
+				&results,
+				lbValue {
+					node = lb_abi_load_part(p, value, part),
+					type = p.abi_results[i].value.type,
+				},
+			)
+		}
+	case .Pointer:
+		assert(p.return_ptr.node != 0)
+		if p.return_ptr.node != value.node do lb_emit_store(p, p.return_ptr, value)
+		if p.abi_function_type.is_foreign {
+			append(
+				&results,
+				lbValue{node = p.return_ptr.node, type = checker.t_rawptr},
+			)
+		}
+	case .Stack:
+		unreachable()
+	}
+
+	edge := lb_emit_jump(p, p.exit)
+	assert(len(results) == len(p.abi_results))
+	for result, i in results do lb_add_phi_incoming(p.abi_results[i], edge, result)
+}
+
+lb_abi_create_return_phis :: proc(p: ^lbProcedure) {
+	ft := p.abi_function_type
+	ret := ft.result
+	p.exit.terminated = false
+	lb_start_block(p, p.exit)
+	switch ret.kind {
+	case .Ignore:
+	case .Scalar:
+		type := ret.type
+		if ft.is_foreign && (ret.pieces[0].dt == .I8 || ret.pieces[0].dt == .I16) do type = checker.t_u32
+		append(&p.abi_results, lb_create_phi(p, "result", type))
+	case .Coerce:
+		for part in ret.pieces {
+			type := checker.t_u64
+			#partial switch part.dt {
+			case .F32:
+				type = checker.t_f32
+			case .F64:
+				type = checker.t_f64
+			}
+			append(&p.abi_results, lb_create_phi(p, "result", type))
+		}
+	case .Pointer:
+		if ft.is_foreign do append(&p.abi_results, lb_create_phi(p, "sret", checker.t_rawptr))
+	case .Stack:
+		unreachable()
+	}
+	p.exit.terminated = true
+	lb_start_block(p, p.entry)
+}
+
+lbAbiBodyStorage :: struct {
+	saved: lbProcedure,
+	graph: arna.Allocator,
+	meta:  arna.Allocator,
+	temps: arna.Temps,
+}
+
+lb_abi_open_body :: proc(p: ^lbProcedure) {
+	assert(p.abi_body == nil && !p.is_foreign && !p.is_done)
+	m := p.module
+	body := new(lbAbiBodyStorage, m.allocator)
+	body.saved = p^
+	assert(arna.init(&body.graph, 64 * 1024 * 1024) == nil)
+	assert(arna.init(&body.meta, 64 * 1024 * 1024) == nil)
+	for &temp in body.temps do assert(arna.init(&temp, 64 * 1024 * 1024) == nil)
+
+	p.abi_body = body
+	p.allocator = arna.allocator(&body.meta)
+	p.abi_parent = m.curr_procedure
+	m.curr_procedure = p
+	p.defer_stmts.allocator = p.allocator
+	p.branch_blocks.allocator = p.allocator
+	p.context_stack.allocator = p.allocator
+	p.scope_stack.allocator = p.allocator
+	p.multi_assign_copy_slots.allocator = p.allocator
+	p.raw_input_parameters.allocator = p.allocator
+	lb_begin_graph(p, &body.graph, &body.temps)
+}
+
+lb_abi_close_body :: proc(p: ^lbProcedure) {
+	m := p.module
+	body := p.abi_body
+	assert(body != nil && m.curr_procedure == p)
+	lb_finish_procedure(p, m.abi_opt_flags)
+	arenas: [6]arna.Allocator
+	for &arena in arenas do assert(arna.init(&arena, 16 * 1024 * 1024) == nil)
+	out := lb_emit_proc_code(
+		p,
+		{&arenas[0], &arenas[1], &arenas[2], &arenas[3], &arenas[4], &arenas[5]},
+		m.abi_regalloc_mode,
+	)
+	out.code = slice.clone(out.code, m.allocator)
+	out.constants = slice.clone(out.constants, m.allocator)
+	out.relocs = slice.clone(out.relocs, m.allocator)
+	out.slocs = slice.clone(out.slocs, m.allocator)
+	out.cfi = slice.clone(out.cfi, m.allocator)
+	out.dbg_locs = slice.clone(out.dbg_locs, m.allocator)
+	m.elf_procs[p.value.id].out = out
+	for &arena in arenas do arna.destroy(&arena)
+
+	m.curr_procedure = p.abi_parent
+	body.saved.children = p.children
+	body.saved.is_done = true
+	p^ = body.saved
+	arna.destroy(&body.graph)
+	arna.destroy(&body.meta)
+	for &temp in body.temps do arna.destroy(&temp)
+	free(body, m.allocator)
+}

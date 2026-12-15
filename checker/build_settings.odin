@@ -1250,7 +1250,7 @@ infer_object_extension_from_build_context :: proc() -> string {
 
 // NOTE(Jeroen): Set/create the output and other paths and report an error as appropriate.
 // We've previously called `parse_build_flags`, so `out_filepath` should be set.
-init_build_paths :: proc(init_filename: string) -> bool {
+init_build_paths :: proc(init_filename: string, out := "") -> bool {
 	ha := heap_allocator()
 	bc := &build_context
 
@@ -1389,6 +1389,32 @@ init_build_paths :: proc(init_filename: string) -> bool {
 		// Command doesn't produce output files. We're done.
 		return true
 	}
-	assert(!produces_output_file)
-	return false
+	assert(bc.build_mode == BuildMode_Object)
+	name := main_pkg.name
+	if main_pkg_is_dir {
+		name = build_project_name
+	}
+	if name == "/" {
+		name = "output"
+	}
+	output := out
+	if output == "" {
+		output = name
+	} else if os.is_directory(output) {
+		output = strings.concatenate({output, "/", name}, context.allocator)
+	}
+	if path_extension(output) == "" {
+		output = strings.concatenate({output, ".o"}, context.allocator)
+	}
+	output = path_to_full_path(context.allocator, output)
+	separator := strings.last_index_byte(output, '/')
+	if separator < 0 || separator == len(output) - 1 {
+		fmt.eprintf("Invalid output path '%s'\n", out)
+		return false
+	}
+	bc.build_paths[BuildPath_Output] = {
+		basename = output[:separator],
+		name     = output[separator + 1:],
+	}
+	return true
 }

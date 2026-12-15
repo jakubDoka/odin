@@ -1,5 +1,6 @@
 package odinc2
 
+import "backend"
 import "checker"
 import "core:flags"
 import "core:fmt"
@@ -7,8 +8,13 @@ import "core:mem"
 import "core:os"
 import "core:strings"
 
-Check_Flags :: struct {
+Command_Flags :: struct {
 	pkg:                       string `args:"pos=0,required"`,
+	build_mode:                string,
+	out:                       string,
+	plain_atomics:             bool,
+	odin_swiftself:            bool `usage:"Pass the Odin context in R13 instead of using the pinned Odin ABI"`,
+	unsupported:               string,
 	file:                      bool,
 	no_entry_point:            bool,
 	target:                    string,
@@ -38,10 +44,14 @@ main :: proc() {
 }
 
 run :: proc(args: []string) -> int {
-	if len(args) == 0 || args[0] != "check" {
+	if len(args) == 0 || (args[0] != "check" && args[0] != "build") {
 		fmt.eprintln("Usage: odinc2 check <package-or-file> [flags]")
+		fmt.eprintln(
+			"       odinc2 build <package-or-file> -build-mode:obj [flags]",
+		)
 		return 1
 	}
+	build := args[0] == "build"
 
 	permanent, temporary: mem.Dynamic_Arena
 	heap := checker.heap_allocator()
@@ -90,21 +100,49 @@ run :: proc(args: []string) -> int {
 	bc.sandbox_roots.allocator = context.allocator
 	checker.init_build_context_error_pos_style()
 	bc.command_kind = checker.Command_check
-	bc.command = "check"
-	bc.no_output_files = true
+	if build {
+		bc.command_kind = checker.Command_build
+		bc.build_mode = checker.BuildMode_Object
+	}
+	bc.command = args[0]
+	bc.no_output_files = !build
 	bc.did_you_mean_limit = checker.DEFAULT_DID_YOU_MEAN_LIMIT
 	checker.string_set_init(&bc.custom_attributes)
 	checker.string_set_init(&bc.vet_packages)
 
-	options := Check_Flags {
+	options := Command_Flags {
 		max_error_count    = checker.DEFAULT_MAX_ERROR_COLLECTOR_COUNT,
 		no_escape_analysis = true,
 		no_atomic_analysis = true,
 	}
 	if err := flags.parse(&options, args[1:], .Odin); err != nil {
-		flags.print_errors(Check_Flags, err, "odinc2 check", .Odin)
+		flags.print_errors(
+			Command_Flags,
+			err,
+			fmt.tprintf("odinc2 %s", args[0]),
+			.Odin,
+		)
 		_, help := err.(flags.Help_Request)
 		return 0 if help else 1
+	}
+	if build {
+		if options.build_mode != "obj" {
+			fmt.eprintln("odinc2 build requires -build-mode:obj")
+			return 1
+		}
+		if options.unsupported != "" && options.unsupported != "error" {
+			fmt.eprintln("Invalid -unsupported mode; expected 'error'")
+			return 1
+		}
+	} else if options.build_mode != "" ||
+	   options.out != "" ||
+	   options.plain_atomics ||
+	   options.odin_swiftself ||
+	   options.unsupported != "" {
+		fmt.eprintln(
+			"-build-mode, -out, -plain-atomics, -odin-swiftself and -unsupported are build flags",
+		)
+		return 1
 	}
 	target, flags_ok := apply_flags(options)
 	if !flags_ok {return 1}
@@ -121,7 +159,14 @@ run :: proc(args: []string) -> int {
 		}
 	}
 	checker.init_build_context(target, checker.Subtarget_Default)
-	if !checker.init_build_paths(init_filename) || !init_target_features() {
+	if build &&
+	   (bc.metrics.os != checker.TargetOs_linux ||
+			   bc.metrics.arch != checker.TargetArch_amd64) {
+		fmt.eprintln("odinc2 build supports only Linux amd64")
+		return 1
+	}
+	if !checker.init_build_paths(init_filename, options.out) ||
+	   !init_target_features() {
 		return 1
 	}
 
@@ -165,11 +210,32 @@ run :: proc(args: []string) -> int {
 	if checker.any_errors() || checker.any_warnings() {
 		checker.print_all_errors()
 	}
-	return 1 if checker.any_errors() else 0
+	if checker.any_errors() {
+		return 1
+	}
+	if build {
+		if checker.output_overwrites_an_input(parser) {
+			return 1
+		}
+		out := checker.path_to_string(
+			context.allocator,
+			bc.build_paths[checker.BuildPath_Output],
+		)
+		if !backend.build_object(
+			c,
+			out,
+			options.plain_atomics,
+			options.unsupported == "error",
+			options.odin_swiftself,
+		) {
+			return 1
+		}
+	}
+	return 0
 }
 
 apply_flags :: proc(
-	options: Check_Flags,
+	options: Command_Flags,
 ) -> (
 	target: ^checker.TargetMetrics,
 	ok: bool,
@@ -402,11 +468,13 @@ resolve_initial_package :: proc(
 		}
 	}
 
-	fmt.eprintln(
-		"ERROR: `odinc2 check` takes a package/directory as its first argument.",
+	command := checker.build_context.command
+	fmt.eprintf(
+		"ERROR: `odinc2 %s` takes a package/directory as its first argument.\n",
+		command,
 	)
 	if os.exists(path) {
-		fmt.eprintf("Did you mean `odinc2 check %s -file`?\n", path)
+		fmt.eprintf("Did you mean `odinc2 %s %s -file`?\n", command, path)
 		fmt.eprintln(
 			"The `-file` flag tells it to treat a file as a self-contained package.",
 		)

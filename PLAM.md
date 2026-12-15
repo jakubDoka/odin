@@ -518,7 +518,8 @@ Rough volumes, not costs.
 
 ## Milestone 2: code generation on `bac`
 
-Status: agreed in discussion, not started. Everything above stays in force
+Status: B0–B3 passed; B4 Wave 1 is integrated and Wave 2 is in progress.
+Everything above stays in force
 (operating instructions, formatting, time limits, checkpoints, model roles)
 unless this section says otherwise.
 
@@ -600,34 +601,48 @@ the shim offering same-named helpers that take `^Type`.
 
 **E4. Control flow: block adapter.** `lb_create_block`, `lb_start_block`,
 `lb_emit_jump`, `lb_emit_if` are implemented on raw `bac` nodes with lazy
-memory phis; statement lowering is translated unchanged. Odin's control flow
-is reducible, which is all `bac` supports. Per block: a Region or Loop node,
-a memory phi, pending predecessors, and flags `started`, `is_loop`, `dead`.
+memory phis. Each block keeps provisional control and memory nodes, edge
+snapshots, and its own current control and memory when emission resumes.
 
-- Loop headers must be `Loop` nodes when started. They are identified by
-  block name (`for.loop`, `for.body`, `*.loop`, `for.unroll.loop.*`,
-  `loop.loop`); a speculative Loop that gets no back edge is dissolved the
-  way `ssa.end_loop` does it.
-- Memory is the only value needing lazy phis, since locals are stack slots.
-- Emission into a block with no live predecessor is suppressed entirely.
-- Three C++ patterns are emulated in the adapter: `LLVMBuildSwitch` as an
-  if-chain, erasing a just-emitted conditional branch (constant `if`), and
-  `LLVMPositionBuilderBefore` (one site, `stmt.cpp:2987`).
+- Lowerers mark loop headers explicitly at block creation. At sealing, the
+  adapter merges multiple entry or backedges into the Loop's two inputs,
+  or dissolves a Loop with no backedge.
+- Local variables are stack slots. Explicit SSA value phis, such as those
+  for short-circuit expressions, use edge handles to identify incoming values.
+- Seal the CFG before optimization. Late edges may make a block reachable.
+  Drop unreachable paths and collapse single-predecessor Regions during sealing.
+- Model `LLVMBuildSwitch` as an if-chain and constant-branch erasure by
+  disabling the unused edge. The aggregate copy inserted with
+  `LLVMPositionBuilderBefore` (`llvm_backend_stmt.cpp:2989`) still needs
+  a snapshot strategy under E2.
 - The client creates no `Jump` or `Always` nodes and never runs peepholes on
   its placeholder nodes.
 
-This is confirmed by reading only. Phase B1 proves it. **If it fails, `bac`
-is still not changed:** the control-flow parts (`llvm_backend_stmt.cpp`,
-about 4k lines, plus the short-circuit, ternary and `or_*` paths in
-`llvm_backend_expr.cpp`) are written fresh on `ssa.start_if`,
-`ssa.start_loop` and `ssa.start_block`, and only the block-free code is
-translated.
+The B1 cases passed with the raw adapter, including late switch fallthrough
+and multiple backedges. Keep this route for translation.
 
-**E5. Odin calling convention fits `bac`.** It is internal, so it is defined
-within `bac`'s limits: non-register aggregates by pointer, at most two
-return registers per class, further results through hidden pointers,
-`context` as an ordinary pointer parameter. True System V is needed only for
-`"c"` and foreign procedures.
+**E5. Odin calling convention fits `bac`.** Non-register aggregates use
+pointers and returns use up to two registers per class, with larger results
+returned through a hidden pointer.
+
+The pinned compiler uses the LLVM C convention and appends the Odin
+`context` pointer as the last ordinary argument. This is the default in
+`odinc2`. The optional `-odin-swiftself` object-build flag uses a custom
+`bac` convention for Odin calls, passing context in R13 as LLVM's
+`swiftself` attribute does. R13 is preserved on return; ordinary results
+keep their existing registers. Use the same context convention for both
+ends of an Odin call. C and contextless calls do not pass an implicit
+context in either mode.
+
+Context placement is only one part of mixed-object compatibility. Pinned
+Odin can split multiple results into separate output pointers, while the
+port currently classifies the combined tuple as a single ABI result.
+
+For B5, the pinned SysV classifier is `Odin/src/llvm_abi.cpp:1368–2195`.
+Use `odinc/gen.odin:95–318` as a starting point for the `bac` interface;
+its classifier also treats padding as integer data. Cross-check padded
+float aggregates, packed and tagged unions, sub-word extensions, hidden
+result pointers, and register exhaustion with C callers and callees.
 
 **E6. Constants and data.** `lb_const_value` and the type info tables are
 redesigned to write bytes plus relocations into front-end-owned globals,
@@ -646,7 +661,7 @@ Sorting of `bac`'s gaps:
 | Handling | Items |
 |---|---|
 | Emulate in the front end | 128-bit integers as pairs with libgcc calls; `bswap`, `clz`, rotates, bit reverse; overflow and saturating arithmetic; switch as if-chain; `sqrt`, `floor`, `ceil`, `trunc`, `min`, `max`, `fma` through library calls; `f16` through conversion library calls; `expect`, `prefetch`, `cpu_relax` as no-ops; `debug_trap` as trap; byte-swapped endian types |
-| Registry (trap by default) | atomics and fences; thread-locals; volatile and non-temporal access; SIMD beyond what `bac` has (no scalarising in M2); asm templates and raw inline asm (`cpuid`, `xgetbv`, valgrind); `alloca`; return, frame and stack address; `c_va_*`; Objective-C; wasm intrinsics; `syscall` outside Linux amd64; naked procedures |
+| Registry (trap by default) | atomics and fences; thread-locals; volatile and non-temporal access; SIMD operations without a lowering (see the limited B6 scalar lowering below); asm templates and raw inline asm (`cpuid`, `xgetbv`, valgrind); `alloca`; return, frame and stack address; `c_va_*`; Objective-C; wasm intrinsics; `syscall` outside Linux amd64; naked procedures |
 | `BLOCKERS.md` when hit | missing `AL` for C varargs calls; stack arguments not 8 bytes in C calls; more than two return registers in C calls; automatic FMA fusion changing float results; any `bac` assert or miscompile |
 
 `base:runtime` declares an asm template on amd64 (`udivmod128`); it goes
@@ -662,7 +677,7 @@ through the registry like any other.
 | Endian integers and floats | the platform type with stored bytes possibly swapped | unchanged from the C++: convert to platform order, operate, convert back. Only `lb_emit_byte_swap` is reimplemented: shifts, masks and ors for 16, 32, 64 bits; halves swapped and exchanged for 128; floats through a bit cast |
 | Other complex and quaternion, matrices | memory aggregates | scalar code per component |
 | `bool` kinds, `rune`, `typeid`, pointers | integers of their size | native |
-| `#simd` vectors | `bac` vector types where it has them | what `bac` lacks goes to the registry |
+| `#simd` vectors | address-backed values, loaded into `bac` vector nodes for supported SSE2 arithmetic | limited scalar lane lowering for B6; remaining operations use the registry |
 
 `f16` in a foreign C call is a registry item; the convention needs a float
 register.
@@ -711,6 +726,16 @@ packages. Record for each which flags it needs (`-plain-atomics`).
 
 Gate: the runner reports identical behaviour for oracle against itself.
 
+On Linux amd64 the pinned oracle needs `-use-single-module` to produce the
+requested single `.o`; otherwise it emits multiple objects. The system C
+driver links the empty, runtime-printing, and `fmt` smoke programs with
+`cc -no-pie <object> -lm -o <executable>`.
+`tools/build-diff` checks the resulting processes' exit status or signal
+and compares both output streams as bytes.
+The integrated runner matched all 358 execution cases against the oracle
+itself. See `CORPUS-BACKEND.md` for the case list and the separate generated
+stress suite.
+
 **B1. Spike: shim core and block adapter.** Hand-written by a Sol-class
 agent: `shim.odin` for scalars, loads, stores, locals, calls;
 `blocks.odin`; `elf.odin`; a minimal driver. Test procedures are built by
@@ -724,21 +749,60 @@ Gate: all spike procedures run correctly at every `bac` optimisation level.
 This decides E4. Then stop once and report (the one review stop of M2):
 which route E4 takes, the shim API, and `BLOCKERS.md` so far.
 
+Source audit for this spike:
+
+- Generated map procedures also use `loop`, `slot-loop`, `scan-loop`, and
+  `swap-loop` as headers (`Odin/src/llvm_backend.cpp:790,1030,1116,1138`).
+- Use the incoming control and memory directly for a single predecessor:
+  `bac/gcm.odin:58–59` assumes a Region has more than one input.
+- Finalize loop headers before `ssa.opt`. A `Loop` takes one entry and one
+  backedge (`bac/meta/meta.odin:1001–1007`); merge multiple backedges with
+  their own memory phi, and resolve or dissolve lazy phis using
+  `bac/ssa/ssa.odin:404–446`. Run structural SSA optimization even at level
+  zero, before selecting the amd64 node spec.
+- Exercise late forward edges and block resumption. Union equality and
+  hashing add case edges after emitting their bodies
+  (`Odin/src/llvm_backend.cpp:377–406,540–555`). A mid-list default can
+  fall through to an already-emitted case (`Odin/src/llvm_backend_stmt.cpp:2368–2465`),
+  and the nontrivial switch resumes its condition block. The adapter must
+  distinguish a block whose edges are still pending from a dead block.
+- The ELF writer in `backend/elf.odin` emitted objects from `bac` at all
+  six optimization levels. They linked with the system C driver and ran
+  correctly, exercising local and foreign calls, procedure and data
+  addresses, and constant-pool alignment.
+- `tools/backend-spike` passed 186 native results across all six
+  optimization and register-allocation configurations with stencil inlining
+  disabled. The intentional infinite loop reached native code and timed
+  out in a separate process at each level.
+
 **B2. Skeleton.** As Phase 1 above: types from `llvm_backend.hpp` rewritten
 for E2 by one agent; one agent per file for signatures and stubs; dropped
 files and functions (debug, opt, passes, LLVM type mapping, asm, Objective-C)
-are not stubbed but listed in the manifest as excluded.
+are not stubbed but listed in `backend-manifest.json` as excluded.
 
-Gate: `odin check odinc2/backend` reports zero errors.
+Gate: `odin check odinc2/backend -no-entry-point` reports zero errors.
+
+The integrated skeleton passes with 380 stubs. The source manifest records
+the B4/B5 split, excluded definitions, and the Linux amd64 Clang audit
+annotations. The B1 native harness still passes all 186 result checks.
 
 **B3. Rulebook and pilot.** `RULES-BACKEND.md` adds to `RULES.md`: `.value`
 handling, E2 and E3 rewrites, what to do at a direct `LLVM*` call (use a
 shim primitive; if none fits, stop and request one, never improvise),
 `LLVMIsConstant` branches, attributes and metadata (dropped). Pilot on
-`lb_build_if_stmt`, one range-loop builder, and a slice of
-`lb_build_expr_internal`.
+`lb_build_if_stmt` (`llvm_backend_stmt.cpp:3340–3447`),
+`lb_build_range_interval` (`llvm_backend_stmt.cpp:1020–1141`), and
+`lb_build_expr_internal` (`llvm_backend_expr.cpp:4733–5090`). The latter
+fits in one procedure-sized translation fragment.
 
 Gate: pilot compiles and its procedures run correctly in the B1 harness.
+
+All three procedures are integrated. The B1 native pipeline passed 54 `if`,
+126 interval-loop, and 84 expression results across six configurations.
+The isolated fixtures supply dependencies still scheduled for B4/B5, so
+these checks exercise the pilot procedures rather than the build command.
+The expression pilot merges scalars by edge and snapshots aggregate branch
+values into private storage.
 
 **B4. Translation.** Waves and stitching as in Phase 3. Wave 1:
 `llvm_backend_stmt.cpp` (or its fresh rewrite if E4 failed). Wave 2:
@@ -747,6 +811,19 @@ expressions, variadics, non-SIMD builtins), `backend` (equal, hasher, map
 procedure generators, startup, cleanup, main).
 
 Gate: zero compile errors, no `unimplemented()` outside B5's list.
+
+All 52 Wave 1 statement procedures are integrated. The package checks and
+the B1 native harness still passes. The translated paths use the frozen
+B5 seams for aggregate storage, typed calls, overflow, and procedure ABI;
+full statement execution remains a bring-up gate.
+
+The expression pilot also passed its 84 native results with the translated
+`lb_build_cond` replacing the fixture's branch builder.
+
+All Wave 2 procedures are integrated. The backend package checks, and the
+stub audit found no `unimplemented()` bodies outside the B5 manifest.
+Generated equality, hashing, and map procedures return module symbols;
+each caller materializes the symbol in its own graph.
 
 **B5. Hand-written parts.** Sol-class agents, new code: `data.odin` and the
 redesign of `lb_const_value` and the type info tables (E6); the type
@@ -759,6 +836,11 @@ pass (about 100 lines); the flags of E7 and `-build-mode:obj` in
 `main.odin`.
 
 Gate: an empty `main` builds, links and exits 0.
+
+The object-mode gate passed with `-plain-atomics` and external linking via
+`cc -no-pie -lm`. The driver uses the typed Odin/SysV ABI, E6 data and RTTI,
+and E7 diagnostics and traps. Procedure instrumentation currently uses the
+E7 return-address trap when the callbacks are enabled.
 
 **B6. Bring-up.** Walk the corpus in order; first difference, fix, repeat;
 three rounds without progress moves on, as in Phase 5. A crash or wrong
@@ -773,11 +855,45 @@ Gates, in order:
 4. `tests/TESTS.md` programs match.
 5. The selected `Odin/tests` packages match, or are marked blocked.
 
+The first two B6 gates pass: `runtime.print_string` matches the 33 bytes on
+stderr and `fmt.println` matches the 14 bytes on stdout. Ordinary local slots
+use offsets from one aligned frame base, reducing register pressure in
+`fmt_struct_fields`; over-aligned slots retain their own alignment. The
+`program/module-imports` slice backing now uses module storage when built by
+a global initializer, and `program/int128` uses the SysV libgcc division
+and remainder helpers in place of the pinned runtime's assembly template.
+See `BLOCKERS.md` for the confirmed `bac` failures and reproductions.
+
+For the generic Linux amd64 corpus, the port uses scalar lane operations
+for integer comparisons, masks, selection and reductions, including the
+16-bit lane reduction that `bac` miscompiles. It also materializes vector
+broadcasts and lane memory operations. This is a limited addition to the
+original SIMD plan. `runtime.cstring_len` uses `strlen` after the pinned
+nil check, so the selected upstream tests do not reach the runtime's
+volatile SIMD scan.
+
+The verified configuration is generic Linux amd64. A separate
+`-microarch:x86-64-v3` byte-scanner probe hit the register-allocation round
+limit in `runtime::chacha8rand_refill_simd256`. That integration failure has
+not been isolated to a `bac`-only reproduction. Custom ELF link sections
+also remain unsupported.
+
+The default object ABI was cross-linked in both directions with pinned
+Odin. R13 mode was cross-linked in both directions with LLVM C objects
+using `swiftself`. The fixture passed enough integer arguments to use the
+stack, returned an aggregate by hidden pointer, and made an indirect
+callback under a different context.
+
+All 358 B0 executable comparisons passed in each context ABI mode:
+default and `-odin-swiftself`. The B1 harness passed 186 native results
+across six configurations, and the checker still matched all 30 accepting
+semantics exports and five rejections.
+
 ### Risks
 
 | Risk | Mitigation |
 |---|---|
-| E4 holds on the spike but a later pattern needs a late forward edge into a started block | adapter asserts on it; non-loop regions and their memory phis are built to grow |
+| E4 holds on the spike but another upstream edge pattern differs | verify edge handles and final reachability with a focused native reproduction |
 | Aggregate-as-address (E2) is applied inconsistently by translators | rulebook, and shim helpers that assert on the flag |
 | `bac` asserts on adapter-built graphs (phi and region input counts, Loop with more than two inputs, dangling nodes) | covered by the B1 spike cases; otherwise `BLOCKERS.md` |
 | Float output differs because of FMA fusion | compare with it noted; log programs affected |

@@ -1,0 +1,759 @@
+package backend
+
+import "../../bac"
+import "../../bac/amd64"
+import "../../bac/ssa"
+import "../checker"
+
+lb_builtin_unsigned_type :: proc(size: i64) -> ^Type {
+	return checker.t_u128 if size == 16 else lb_scalar_bits_type(size)
+}
+
+lb_builtin_path_ended :: proc(p: ^lbProcedure) -> bool {
+	return p.current == nil || p.current.terminated
+}
+
+lb_unsupported_builtin :: proc(
+	p: ^lbProcedure,
+	expr: ^checker.Ast,
+	type: ^Type,
+	id: checker.BuiltinProcId,
+	feature: lbUnsupportedFeature,
+) -> lbValue {
+	for arg in expr.CallExpr.args {
+		arg := arg
+		if arg.kind == checker.Ast_FieldValue {
+			arg = arg.FieldValue.value
+		}
+		#partial switch checker.type_and_value_of_expr(arg).mode {
+		case .Addressing_Value,
+		     .Addressing_Variable,
+		     .Addressing_MapIndex,
+		     .Addressing_OptionalOk,
+		     .Addressing_OptionalOkPtr,
+		     .Addressing_Context,
+		     .Addressing_SoaVariable,
+		     .Addressing_SwizzleValue,
+		     .Addressing_SwizzleVariable:
+			lb_build_expr(p, arg)
+			if lb_builtin_path_ended(p) do return {}
+		}
+	}
+	return lb_emit_unsupported_value(
+		p,
+		feature,
+		checker.ast_token(expr).pos,
+		type,
+		checker.builtin_procs[id].name,
+	)
+}
+
+lb_build_builtin_syscall :: proc(
+	p: ^lbProcedure,
+	args: []^checker.Ast,
+) -> lbValue {
+	assert(len(args) >= 1 && len(args) <= 7)
+	values: [7]lbValue
+	for arg, i in args {
+		x := lb_build_expr(p, arg)
+		if lb_builtin_path_ended(p) do return {}
+		values[i] = lb_emit_conv(p, x, checker.t_uintptr)
+	}
+	return lb_emit_linux_amd64_syscall(p, values[:len(args)])
+}
+
+lb_emit_linux_amd64_syscall :: proc(
+	p: ^lbProcedure,
+	values: []lbValue,
+) -> lbValue {
+	assert(len(values) >= 1 && len(values) <= 7)
+	b := lb_current_block(p)
+	inputs: [bac.CALL_PREFIX + 7]bac.Node_ID
+	inputs[0], inputs[1] = b.ctrl, b.mem
+	for value, i in values {
+		assert(value.type == checker.t_uintptr && !value.is_address)
+		inputs[bac.CALL_PREFIX + i] = value.node
+	}
+	b.ctrl, b.mem = ssa.make_call(
+		&p.ir,
+		inputs[:bac.CALL_PREFIX + len(values)],
+		{cid = max(u32), flags = {ccid = amd64.AMD64_LINUX_SYSCALL_CC}},
+	)
+	lb_retain(p, b.mem)
+	return {
+		lb_retain(p, ssa.add_call_ret(&p.ir, b.ctrl, .I64)),
+		checker.t_uintptr,
+		false,
+		nil,
+	}
+}
+
+lb_build_builtin_soa_copy_from_slice :: proc(
+	p: ^lbProcedure,
+	args: []^checker.Ast,
+) {
+	ptr := lb_build_expr(p, args[0])
+	if lb_builtin_path_ended(p) do return
+	offset := lb_build_expr(p, args[1])
+	if lb_builtin_path_ended(p) do return
+	slice := lb_build_expr(p, args[2])
+	if lb_builtin_path_ended(p) do return
+
+	array_type := checker.base_type(checker.type_deref(ptr.type))
+	assert(checker.is_type_soa_dynamic_array(array_type))
+	field_count := checker.soa_field_count(array_type)
+	if field_count == 0 do return
+
+	slice_type := checker.base_type(slice.type)
+	assert(
+		slice_type.kind == .Type_Slice &&
+		checker.are_types_identical(
+			slice_type.Slice.elem,
+			array_type.Struct.soa_elem,
+		),
+	)
+	arg_ptr := lb_slice_elem(p, slice)
+	arg_len := lb_slice_len(p, slice)
+	soa_array_len := lb_soa_struct_len(p, ptr)
+	offset = lb_emit_conv(p, offset, checker.t_int)
+	max_soa_len := lb_emit_arith(
+		p,
+		checker.Token_Sub,
+		soa_array_len,
+		offset,
+		checker.t_int,
+	)
+	max_len := lb_emit_min(p, checker.t_int, arg_len, max_soa_len)
+
+	columns: [16]lbValue
+	if field_count <= len(columns) {
+		for i in 0 ..< field_count {
+			columns[i] = lb_emit_load_ptr(p, lb_emit_struct_ep(p, ptr, i32(i)))
+		}
+	}
+	for i in 0 ..< field_count {
+		column: lbValue
+		if field_count <= len(columns) {
+			column = columns[i]
+		} else {
+			column = lb_emit_load_ptr(p, lb_emit_struct_ep(p, ptr, i32(i)))
+		}
+		loop := lb_loop_start_runtime(p, max_len)
+		index := lb_emit_arith(
+			p,
+			checker.Token_Add,
+			loop.idx,
+			offset,
+			checker.t_int,
+		)
+		dst := lb_emit_ptr_offset(p, column, index)
+		// Make sure it's ^T and not [^]T.
+		dst.type = checker.alloc_type_multi_pointer_to_pointer(dst.type)
+		src := lb_emit_ptr_offset(p, arg_ptr, loop.idx)
+		src = lb_emit_soa_column_elem_ep(p, src, i32(i))
+
+		t := checker.type_deref(dst.type)
+		assert(checker.are_types_identical(t, checker.type_deref(src.type)))
+		if field_count <= len(columns) {
+			lb_emit_store(p, {node = dst.node, type = t}, lb_emit_load_ptr(p, src))
+		} else {
+			lb_mem_copy_non_overlapping(
+				p,
+				dst,
+				src,
+				lb_const_int(p, checker.t_int, checker.type_size_of(t)),
+			)
+		}
+		lb_loop_end(p, loop)
+	}
+}
+
+lb_build_builtin_math :: proc(
+	p: ^lbProcedure,
+	args: []^checker.Ast,
+	type: ^Type,
+	id: checker.BuiltinProcId,
+) -> lbValue {
+	t := checker.t_f32 if checker.type_size_of(type) == 4 else checker.t_f64
+	name := "sqrtf" if t == checker.t_f32 else "sqrt"
+	if id == .BuiltinProc_fused_mul_add {
+		name = "fmaf" if t == checker.t_f32 else "fma"
+	}
+	values: [3]lbValue
+	for arg, i in args {
+		x := lb_build_expr(p, arg)
+		if lb_builtin_path_ended(p) do return {}
+		values[i] = lb_emit_conv(p, lb_emit_conv(p, x, type), t)
+	}
+	value := lb_emit_c_scalar_call(p, name, values[:len(args)], t)
+	return lb_emit_conv(p, value, type)
+}
+
+lb_build_builtin_len_cap :: proc(
+	p: ^lbProcedure,
+	arg: ^checker.Ast,
+	id: checker.BuiltinProcId,
+) -> lbValue {
+	v := lb_build_expr(p, arg)
+	if lb_builtin_path_ended(p) do return {}
+	t := checker.base_type(v.type)
+	if checker.is_type_pointer(t) {
+		v = lb_emit_load_ptr(p, v)
+		t = checker.type_deref(t)
+	}
+	if id == .BuiltinProc_cap {
+		if checker.is_type_slice(t) do return lb_slice_len(p, v)
+		if checker.is_type_dynamic_array(t) do return lb_dynamic_array_cap(p, v)
+		if checker.is_type_map(t) do return lb_map_cap(p, v)
+		if checker.is_type_soa_struct(t) do return lb_soa_struct_cap(p, v)
+		panic("Unreachable")
+	}
+	if checker.is_type_cstring(t) do return lb_cstring_len(p, v)
+	if checker.is_type_cstring16(t) do return lb_cstring16_len(p, v)
+	if checker.is_type_string(t) || checker.is_type_string16(t) do return lb_string_len(p, v)
+	if checker.is_type_slice(t) do return lb_slice_len(p, v)
+	if checker.is_type_dynamic_array(t) do return lb_dynamic_array_len(p, v)
+	if checker.is_type_fixed_capacity_dynamic_array(t) do return lb_fixed_capacity_dynamic_array_len(p, v)
+	if checker.is_type_map(t) do return lb_map_len(p, v)
+	if checker.is_type_soa_struct(t) do return lb_soa_struct_len(p, v)
+	if checker.is_type_array(t) do panic("Array lengths are constant")
+	panic("Unreachable")
+}
+
+lb_build_builtin_complex :: proc(
+	p: ^lbProcedure,
+	expr: ^checker.Ast,
+	type: ^Type,
+	id: checker.BuiltinProcId,
+) -> lbValue {
+	args := expr.CallExpr.args
+	fields: [4]lbValue
+	for arg, index in args {
+		arg, index := arg, index
+		if id == .BuiltinProc_quaternion {
+			assert(arg.kind == checker.Ast_FieldValue)
+			field := arg.FieldValue.field
+			assert(field.kind == checker.Ast_Ident)
+			// @QuaternionLayout
+			switch field.Ident.token.string {
+			case "x", "imag":
+				index = 0
+			case "y", "jmag":
+				index = 1
+			case "z", "kmag":
+				index = 2
+			case "w", "real":
+				index = 3
+			case:
+				panic("invalid quaternion field")
+			}
+			arg = arg.FieldValue.value
+		}
+		fields[index] = lb_build_expr(p, arg)
+		if lb_builtin_path_ended(p) do return {}
+	}
+	elem := checker.base_complex_elem_type(type)
+	for &field in fields[:len(args)] {
+		field = lb_emit_conv(p, field, elem)
+	}
+	return lb_build_struct_value(p, type, raw_data(fields[:]), len(args))
+}
+
+lb_build_builtin_compress_values :: proc(
+	p: ^lbProcedure,
+	args: []^checker.Ast,
+	type: ^Type,
+) -> lbValue {
+	value_count := 0
+	for arg in args {
+		t := checker.base_type(checker.type_of_expr(arg))
+		value_count += len(t.Tuple.variables) if checker.is_type_tuple(t) else 1
+	}
+	if value_count == 1 {
+		x := lb_build_expr(p, args[0])
+		if lb_builtin_path_ended(p) do return {}
+		return lb_emit_conv(p, x, type)
+	}
+
+	t := checker.base_type(type)
+	assert(
+		checker.is_type_struct(t) ||
+		checker.is_type_tuple(t) ||
+		checker.is_type_array_like(t),
+	)
+	dst := lb_add_local_generated(p, type, true)
+	ptr := lb_addr_get_ptr(p, dst)
+	index := 0
+	for arg in args {
+		x := lb_build_expr(p, arg)
+		if lb_builtin_path_ended(p) do return {}
+		tuple := checker.base_type(x.type)
+		count := len(tuple.Tuple.variables) if checker.is_type_tuple(tuple) else 1
+		for i in 0 ..< count {
+			y := x
+			if checker.is_type_tuple(tuple) {
+				y = lb_emit_tuple_ev(p, x, i32(i))
+			}
+			fp: lbValue
+			if checker.is_type_array_like(t) {
+				fp = lb_emit_array_epi(p, ptr, index)
+			} else {
+				fp = lb_emit_struct_ep(p, ptr, i32(index))
+			}
+			elem := checker.type_deref(fp.type)
+			lb_emit_store(p, {node = fp.node, type = elem}, lb_emit_conv(p, y, elem))
+			index += 1
+		}
+	}
+	assert(index == value_count)
+	return lb_addr_load(p, dst)
+}
+
+lb_build_builtin_abs :: proc(p: ^lbProcedure, x: lbValue) -> lbValue {
+	t := x.type
+	if checker.is_type_unsigned(t) {
+		return x
+	}
+	if checker.is_type_quaternion(t) {
+		switch checker.type_size_of(t) {
+		case 8:
+			return lb_emit_runtime_call(p, "abs_quaternion64", {x})
+		case 16:
+			return lb_emit_runtime_call(p, "abs_quaternion128", {x})
+		case 32:
+			return lb_emit_runtime_call(p, "abs_quaternion256", {x})
+		}
+		panic("Unknown complex type")
+	}
+	if checker.is_type_complex(t) {
+		switch checker.type_size_of(t) {
+		case 4:
+			return lb_emit_runtime_call(p, "abs_complex32", {x})
+		case 8:
+			return lb_emit_runtime_call(p, "abs_complex64", {x})
+		case 16:
+			return lb_emit_runtime_call(p, "abs_complex128", {x})
+		}
+		panic("Unknown complex type")
+	}
+	if checker.is_type_float(t) {
+		bits_type: ^Type
+		sign: u64
+		switch checker.type_size_of(t) {
+		case 2:
+			bits_type, sign = checker.t_u16, 0x8000
+		case 4:
+			bits_type, sign = checker.t_u32, 0x80000000
+		case 8:
+			bits_type, sign = checker.t_u64, 0x8000000000000000
+		case:
+			panic("abs: unhandled float size")
+		}
+		if checker.is_type_different_to_arch_endianness(t) do sign = 0x80
+		as_unsigned := lb_emit_transmute(p, x, bits_type)
+		mask := lb_const_int(p, bits_type, transmute(i64)~sign)
+		abs := lb_emit_arith(p, checker.Token_And, as_unsigned, mask, bits_type)
+		return lb_emit_transmute(p, abs, t)
+	}
+
+	zero := lb_emit_const_nil(p, t)
+	cond := lb_emit_comp(p, checker.Token_Lt, x, zero)
+	neg := lb_emit_unary_arith(p, checker.Token_Sub, x, t)
+	return lb_emit_select(p, cond, neg, x)
+}
+
+lb_build_builtin_overflow :: proc(
+	p: ^lbProcedure,
+	args: []^checker.Ast,
+	type: ^Type,
+	id: checker.BuiltinProcId,
+) -> lbValue {
+	tuple := checker.is_type_tuple(type)
+	elem := type.Tuple.variables[0].type if tuple else type
+	x := lb_build_expr(p, args[0])
+	if lb_builtin_path_ended(p) do return {}
+	y := lb_build_expr(p, args[1])
+	if lb_builtin_path_ended(p) do return {}
+	x = lb_emit_conv(p, x, elem)
+	y = lb_emit_conv(p, y, elem)
+	subtract :=
+		id == .BuiltinProc_overflow_sub || id == .BuiltinProc_saturating_sub
+	multiply := id == .BuiltinProc_overflow_mul
+	saturate :=
+		id == .BuiltinProc_saturating_add || id == .BuiltinProc_saturating_sub
+	op := checker.Token_Add
+	if subtract do op = checker.Token_Sub
+	if multiply do op = checker.Token_Mul
+	value := lb_emit_arith(p, op, x, y, elem)
+	if !tuple && !saturate do return value
+
+	zero := lb_emit_const_nil(p, elem)
+	signed := !checker.is_type_unsigned(elem)
+	negative, overflow: lbValue
+	if signed {
+		negative = lb_emit_comp(p, checker.Token_Lt, x, zero)
+	}
+	if multiply {
+		overflow = lb_builtin_mul_overflow(p, x, y, elem, negative)
+	} else if signed {
+		y_negative := lb_emit_comp(p, checker.Token_Lt, y, zero)
+		value_negative := lb_emit_comp(p, checker.Token_Lt, value, zero)
+		y_op := checker.Token_Eq if !subtract else checker.Token_NotEq
+		check_y := lb_emit_comp(p, y_op, negative, y_negative)
+		check_value := lb_emit_comp(
+			p,
+			checker.Token_NotEq,
+			negative,
+			value_negative,
+		)
+		overflow = lb_emit_arith(
+			p,
+			checker.Token_And,
+			check_y,
+			check_value,
+			check_y.type,
+		)
+	} else if subtract {
+		overflow = lb_emit_comp(p, checker.Token_Lt, x, y)
+	} else {
+		overflow = lb_emit_comp(p, checker.Token_Lt, value, x)
+	}
+
+	if saturate {
+		limit := zero
+		if signed {
+			one := lb_emit_const_value(p, elem, checker.exact_value_i64(1))
+			shift := lb_const_int(
+				p,
+				checker.t_int,
+				8 * checker.type_size_of(elem) - 1,
+			)
+			minimum := lb_emit_arith(p, checker.Token_Shl, one, shift, elem)
+			maximum := lb_emit_unary_arith(p, checker.Token_Xor, minimum, elem)
+			limit = lb_emit_select(p, negative, minimum, maximum)
+		} else if !subtract {
+			limit = lb_emit_unary_arith(p, checker.Token_Xor, zero, elem)
+		}
+		return lb_emit_select(p, overflow, limit, value)
+	}
+	fields := [2]lbValue {
+		value,
+		lb_emit_conv(p, overflow, type.Tuple.variables[1].type),
+	}
+	return lb_build_struct_value(p, type, raw_data(fields[:]), len(fields))
+}
+
+lb_builtin_mul_overflow :: proc(
+	p: ^lbProcedure,
+	x, y: lbValue,
+	elem: ^Type,
+	x_negative: lbValue,
+) -> lbValue {
+	size := checker.type_size_of(elem)
+	bits_type := lb_builtin_unsigned_type(size)
+	mag_x := lb_emit_transmute(p, x, bits_type)
+	mag_y := lb_emit_transmute(p, y, bits_type)
+	zero := lb_emit_const_nil(p, bits_type)
+	one := lb_emit_const_value(p, bits_type, checker.exact_value_i64(1))
+	limit := lb_emit_unary_arith(p, checker.Token_Xor, zero, bits_type)
+	if x_negative.node != 0 {
+		y_negative := lb_emit_comp(
+			p,
+			checker.Token_Lt,
+			y,
+			lb_emit_const_nil(p, elem),
+		)
+		negative := lb_emit_comp(p, checker.Token_NotEq, x_negative, y_negative)
+		mag_x = lb_emit_select(
+			p,
+			x_negative,
+			lb_emit_unary_arith(p, checker.Token_Sub, mag_x, bits_type),
+			mag_x,
+		)
+		mag_y = lb_emit_select(
+			p,
+			y_negative,
+			lb_emit_unary_arith(p, checker.Token_Sub, mag_y, bits_type),
+			mag_y,
+		)
+		shift := lb_const_int(p, checker.t_int, 8 * size - 1)
+		negative_limit := lb_emit_arith(
+			p,
+			checker.Token_Shl,
+			one,
+			shift,
+			bits_type,
+		)
+		positive_limit := lb_emit_arith(
+			p,
+			checker.Token_Sub,
+			negative_limit,
+			one,
+			bits_type,
+		)
+		limit = lb_emit_select(p, negative, negative_limit, positive_limit)
+	}
+
+	// Divide magnitudes so MIN * -1 is handled without signed division overflow.
+	nonzero := lb_emit_comp(p, checker.Token_NotEq, mag_y, zero)
+	divisor := lb_emit_select(p, nonzero, mag_y, one)
+	quotient := lb_emit_arith(p, checker.Token_Quo, limit, divisor, bits_type)
+	too_large := lb_emit_comp(p, checker.Token_Gt, mag_x, quotient)
+	return lb_emit_arith(p, checker.Token_And, nonzero, too_large, nonzero.type)
+}
+
+lb_emit_builtin_bit_intrinsic :: proc(
+	p: ^lbProcedure,
+	x: lbValue,
+	type: ^Type,
+	id: checker.BuiltinProcId,
+) -> lbValue {
+	if checker.is_type_simd_vector(type) {
+		return lb_emit_unsupported_value(
+			p,
+			.SIMD,
+			{},
+			type,
+			checker.builtin_procs[id].name,
+		)
+	}
+	size := checker.type_size_of(type)
+	bits_type := lb_builtin_unsigned_type(size)
+	bits := lb_emit_transmute(p, lb_emit_conv(p, x, type), bits_type)
+	lo := lb_emit_conv(p, bits, checker.t_u64)
+	if size <= 8 {
+		res := lb_emit_builtin_bit_word(p, lo, size * 8, id)
+		return lb_emit_transmute(p, lb_emit_conv(p, res, bits_type), type)
+	}
+
+	shift := lb_const_int(p, checker.t_int, 64)
+	hi := lb_emit_conv(
+		p,
+		lb_emit_arith(p, checker.Token_Shr, bits, shift, bits_type),
+		checker.t_u64,
+	)
+	a := lb_emit_builtin_bit_word(p, lo, 64, id)
+	b := lb_emit_builtin_bit_word(p, hi, 64, id)
+	res: lbValue
+	#partial switch id {
+	case .BuiltinProc_reverse_bits:
+		lower := lb_emit_conv(p, b, bits_type)
+		upper := lb_emit_arith(
+			p,
+			checker.Token_Shl,
+			lb_emit_conv(p, a, bits_type),
+			shift,
+			bits_type,
+		)
+		res = lb_emit_arith(p, checker.Token_Or, lower, upper, bits_type)
+	case .BuiltinProc_count_ones, .BuiltinProc_count_zeros:
+		res = lb_emit_conv(p, lb_emit_binop(p, .Add, a, b), bits_type)
+	case .BuiltinProc_count_leading_zeros,
+	     .BuiltinProc_count_leading_ones,
+	     .BuiltinProc_count_trailing_zeros,
+	     .BuiltinProc_count_trailing_ones:
+		if id == .BuiltinProc_count_leading_zeros ||
+		   id == .BuiltinProc_count_leading_ones {
+			a, b = b, a
+		}
+		word_width := lb_const_int(p, checker.t_u64, 64)
+		a_blank := lb_emit_compare(p, .Eq, a, word_width)
+		total := lb_emit_binop(p, .Add, a, b)
+		res = lb_emit_conv(p, lb_emit_select(p, a_blank, total, a), bits_type)
+	case:
+		panic("invalid bit builtin")
+	}
+	return lb_emit_transmute(p, res, type)
+}
+
+lb_emit_builtin_bit_word :: proc(
+	p: ^lbProcedure,
+	x: lbValue,
+	width: i64,
+	id: checker.BuiltinProcId,
+) -> lbValue {
+	x := x
+	if id == .BuiltinProc_count_trailing_ones ||
+	   id == .BuiltinProc_count_leading_ones {
+		mask := lb_const_int(
+			p,
+			checker.t_u64,
+			transmute(i64)(max(u64) >> uint(64 - width)),
+		)
+		x = lb_emit_binop(p, .Xor, x, mask)
+	}
+	if id == .BuiltinProc_reverse_bits ||
+	   id == .BuiltinProc_count_leading_zeros ||
+	   id == .BuiltinProc_count_leading_ones {
+		masks := [?]u64 {
+			0x5555555555555555,
+			0x3333333333333333,
+			0x0f0f0f0f0f0f0f0f,
+			0x00ff00ff00ff00ff,
+			0x0000ffff0000ffff,
+			0x00000000ffffffff,
+		}
+		for mask_bits, i in masks {
+			mask := lb_const_int(p, checker.t_u64, transmute(i64)mask_bits)
+			shift := lb_const_int(p, checker.t_u64, 1 << uint(i))
+			a := lb_emit_binop(p, .And, x, mask)
+			b := lb_emit_binop(p, .And, lb_emit_binop(p, .U_Shr, x, shift), mask)
+			x = lb_emit_binop(p, .Or, lb_emit_binop(p, .Shl, a, shift), b)
+		}
+		if width < 64 {
+			x = lb_emit_binop(
+				p,
+				.U_Shr,
+				x,
+				lb_const_int(p, checker.t_u64, 64 - width),
+			)
+		}
+		if id == .BuiltinProc_reverse_bits do return x
+	}
+	if id != .BuiltinProc_count_ones && id != .BuiltinProc_count_zeros {
+		// x - 1 sets the trailing zeros; the sentinel gives a width-sized count for zero.
+		if width < 64 {
+			x = lb_emit_binop(
+				p,
+				.Or,
+				x,
+				lb_const_int(p, checker.t_u64, 1 << uint(width)),
+			)
+		}
+		prev := lb_emit_binop(p, .Sub, x, lb_const_int(p, checker.t_u64, 1))
+		inverse := lb_emit_binop(p, .Xor, x, lb_const_int(p, checker.t_u64, -1))
+		x = lb_emit_binop(p, .And, prev, inverse)
+	}
+
+	// Linux amd64's baseline does not promise POPCNT.
+	masks := [?]u64{0x5555555555555555, 0x3333333333333333, 0x0f0f0f0f0f0f0f0f}
+	for mask_bits, i in masks {
+		mask := lb_const_int(p, checker.t_u64, transmute(i64)mask_bits)
+		shift := lb_const_int(p, checker.t_u64, 1 << uint(i))
+		a := lb_emit_binop(p, .And, x, mask)
+		b := lb_emit_binop(p, .And, lb_emit_binop(p, .U_Shr, x, shift), mask)
+		x = lb_emit_binop(p, .Add, a, b)
+	}
+	bytes := lb_const_int(p, checker.t_u64, 0x0101010101010101)
+	count := lb_emit_binop(p, .Mul, x, bytes)
+	count = lb_emit_binop(p, .U_Shr, count, lb_const_int(p, checker.t_u64, 56))
+	if id == .BuiltinProc_count_zeros {
+		return lb_emit_binop(p, .Sub, lb_const_int(p, checker.t_u64, width), count)
+	}
+	return count
+}
+
+lb_build_builtin_unaligned :: proc(
+	p: ^lbProcedure,
+	expr: ^checker.Ast,
+	id: checker.BuiltinProcId,
+) -> lbValue {
+	args := expr.CallExpr.args
+	elem := checker.type_deref(checker.type_of_expr(args[0]))
+	ptr := lb_build_expr(p, args[0])
+	if lb_builtin_path_ended(p) do return {}
+	len := lb_const_int(p, checker.t_int, checker.type_size_of(elem))
+	if id == .BuiltinProc_unaligned_store {
+		src := lb_build_expr(p, args[1])
+		if lb_builtin_path_ended(p) do return {}
+		src = lb_emit_conv(p, src, elem)
+		src_ptr := lb_address_from_load_or_generate_local(p, src)
+		lb_mem_copy_non_overlapping(p, ptr, src_ptr, len)
+		return {}
+	}
+	dst := lb_add_local_generated(p, elem, false)
+	lb_mem_copy_non_overlapping(p, lb_addr_get_ptr(p, dst), ptr, len)
+	return lb_addr_load(p, dst)
+}
+
+lb_build_builtin_plain_atomic :: proc(
+	p: ^lbProcedure,
+	args: []^checker.Ast,
+	type: ^Type,
+	id: checker.BuiltinProcId,
+) -> lbValue {
+	ptr := lb_build_expr(p, args[0])
+	if lb_builtin_path_ended(p) do return {}
+	elem := checker.type_deref(ptr.type)
+	addr := lbAddr {
+		node = ptr.node,
+		type = elem,
+	}
+	if id == .BuiltinProc_atomic_load ||
+	   id == .BuiltinProc_atomic_load_explicit {
+		return lb_emit_load(p, addr)
+	}
+
+	arg := lb_build_expr(p, args[1])
+	if lb_builtin_path_ended(p) do return {}
+	arg = lb_emit_conv(p, arg, elem)
+	if id == .BuiltinProc_atomic_store ||
+	   id == .BuiltinProc_atomic_store_explicit {
+		lb_emit_store(p, addr, arg)
+		return {}
+	}
+
+	#partial switch id {
+	case .BuiltinProc_atomic_compare_exchange_strong,
+	     .BuiltinProc_atomic_compare_exchange_strong_explicit,
+	     .BuiltinProc_atomic_compare_exchange_weak,
+	     .BuiltinProc_atomic_compare_exchange_weak_explicit:
+		replacement := lb_build_expr(p, args[2])
+		if lb_builtin_path_ended(p) do return {}
+		replacement = lb_emit_conv(p, replacement, elem)
+		previous := lb_emit_load(p, addr)
+		// LLVM only compares integers and pointers, so a float is compared by its bits, as C does.
+		bits_type := lb_builtin_unsigned_type(checker.type_size_of(elem))
+		a := lb_emit_transmute(p, previous, bits_type)
+		b := lb_emit_transmute(p, arg, bits_type)
+		ok := lb_emit_comp(p, checker.Token_Eq, a, b)
+
+		store := lb_create_block(p, "cmpxchg.store")
+		done := lb_create_block(p, "cmpxchg.done")
+		lb_emit_if(p, ok, store, done)
+		lb_start_block(p, store)
+		lb_emit_store(p, addr, replacement)
+		lb_emit_jump(p, done)
+		lb_start_block(p, done)
+		if !checker.is_type_tuple(type) do return previous
+		fields := [2]lbValue {
+			previous,
+			lb_emit_conv(p, ok, type.Tuple.variables[1].type),
+		}
+		return lb_build_struct_value(p, type, raw_data(fields[:]), len(fields))
+	}
+
+	previous := lb_emit_load(p, addr)
+	op: checker.TokenKind
+	#partial switch id {
+	case .BuiltinProc_atomic_add, .BuiltinProc_atomic_add_explicit:
+		op = checker.Token_Add
+	case .BuiltinProc_atomic_sub, .BuiltinProc_atomic_sub_explicit:
+		op = checker.Token_Sub
+	case .BuiltinProc_atomic_and,
+	     .BuiltinProc_atomic_and_explicit,
+	     .BuiltinProc_atomic_nand,
+	     .BuiltinProc_atomic_nand_explicit:
+		op = checker.Token_And
+	case .BuiltinProc_atomic_or, .BuiltinProc_atomic_or_explicit:
+		op = checker.Token_Or
+	case .BuiltinProc_atomic_xor, .BuiltinProc_atomic_xor_explicit:
+		op = checker.Token_Xor
+	case .BuiltinProc_atomic_exchange, .BuiltinProc_atomic_exchange_explicit:
+		lb_emit_store(p, addr, arg)
+		return previous
+	case:
+		panic("invalid plain atomic operation")
+	}
+	// Bit-set arithmetic has Odin-specific + and - rules, unlike the atomic operations.
+	bits_type := lb_builtin_unsigned_type(checker.type_size_of(elem))
+	a := lb_emit_transmute(p, previous, bits_type)
+	b := lb_emit_transmute(p, arg, bits_type)
+	next := lb_emit_arith(p, op, a, b, bits_type)
+	if id == .BuiltinProc_atomic_nand ||
+	   id == .BuiltinProc_atomic_nand_explicit {
+		next = lb_emit_unary_arith(p, checker.Token_Xor, next, bits_type)
+	}
+	lb_emit_store(p, addr, lb_emit_transmute(p, next, elem))
+	return previous
+}
