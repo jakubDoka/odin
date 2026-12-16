@@ -48,7 +48,7 @@ build_object :: proc(
 	plain_atomics, unsupported_error: bool,
 	odin_swiftself := false,
 ) -> bool {
-	arna.init_scratch(64 * 1024 * 1024)
+	arna.init_scratch(1 << 30)
 	defer arna.deinit_scratch()
 
 	gen := lbGenerator {

@@ -8,7 +8,14 @@ import "core:strings"
 import "core:sync"
 import "core:unicode/utf8"
 
-permanent_allocator :: proc() -> Allocator {return context.allocator}
+// The backend scopes context.allocator to per-procedure arenas, so permanent
+// data such as cached type offsets must not follow it.
+global_permanent_allocator: Allocator
+
+permanent_allocator :: proc() -> Allocator {
+	if global_permanent_allocator.procedure == nil do return heap_allocator()
+	return global_permanent_allocator
+}
 temporary_allocator :: proc() -> Allocator {return context.temp_allocator}
 heap_allocator :: runtime.heap_allocator
 

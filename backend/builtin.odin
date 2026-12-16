@@ -48,6 +48,74 @@ lb_unsupported_builtin :: proc(
 	)
 }
 
+// bac has no node for cpuid or xgetbv; module-local helpers run them through
+// the C ABI and write the registers to the result tuple.
+lb_build_builtin_x86_query :: proc(
+	p: ^lbProcedure,
+	args: []^checker.Ast,
+	type: ^Type,
+	id: checker.BuiltinProcId,
+) -> lbValue {
+	@(static, rodata)
+	CPUID := [?]u8 {
+		0x53, // push rbx
+		0x49, 0x89, 0xD0, // mov r8, rdx
+		0x89, 0xF8, // mov eax, edi
+		0x89, 0xF1, // mov ecx, esi
+		0x0F, 0xA2, // cpuid
+		0x41, 0x89, 0x00, // mov [r8], eax
+		0x41, 0x89, 0x58, 0x04, // mov [r8 + 4], ebx
+		0x41, 0x89, 0x48, 0x08, // mov [r8 + 8], ecx
+		0x41, 0x89, 0x50, 0x0C, // mov [r8 + 12], edx
+		0x5B, // pop rbx
+		0xC3, // ret
+	}
+	@(static, rodata)
+	XGETBV := [?]u8 {
+		0x89, 0xF9, // mov ecx, edi
+		0x0F, 0x01, 0xD0, // xgetbv
+		0x89, 0x06, // mov [rsi], eax
+		0x89, 0x56, 0x04, // mov [rsi + 4], edx
+		0xC3, // ret
+	}
+
+	name, code := "odinc2.x86_cpuid", CPUID[:]
+	if id == .BuiltinProc_x86_xgetbv {
+		name, code = "odinc2.x86_xgetbv", XGETBV[:]
+	}
+	assert(checker.type_size_of(type) == 4 * i64(len(args) * 2))
+
+	m := p.module
+	if checker.string_map_get(&m.members, name) == nil {
+		types := [3]^Type{checker.t_u32, checker.t_u32, checker.t_rawptr}
+		types[len(args)] = checker.t_rawptr
+		helper := checker.alloc_type_proc_from_types(
+			&types[0],
+			u32(len(args) + 1),
+			nil,
+			false,
+			checker.ProcCC_CDecl,
+		)
+		symbol := u32(len(m.elf_procs))
+		append(
+			&m.elf_procs,
+			Elf_Proc{name = name, binding = .Local, out = {code = code}},
+		)
+		lb_add_member(m, name, {.Proc, symbol, helper})
+	}
+
+	values: [3]lbValue
+	for arg, i in args {
+		x := lb_build_expr(p, arg)
+		if lb_builtin_path_ended(p) do return {}
+		values[i] = lb_emit_conv(p, x, checker.t_u32)
+	}
+	result := lb_add_local_generated(p, type, false)
+	values[len(args)] = lb_addr_get_ptr(p, result)
+	lb_emit_c_scalar_call(p, name, values[:len(args) + 1], nil)
+	return lb_addr_load(p, result)
+}
+
 lb_build_builtin_syscall :: proc(
 	p: ^lbProcedure,
 	args: []^checker.Ast,
@@ -398,7 +466,7 @@ lb_build_builtin_overflow :: proc(
 	} else if signed {
 		y_negative := lb_emit_comp(p, checker.Token_Lt, y, zero)
 		value_negative := lb_emit_comp(p, checker.Token_Lt, value, zero)
-		y_op := checker.Token_Eq if !subtract else checker.Token_NotEq
+		y_op := checker.Token_CmpEq if !subtract else checker.Token_NotEq
 		check_y := lb_emit_comp(p, y_op, negative, y_negative)
 		check_value := lb_emit_comp(
 			p,
@@ -706,7 +774,7 @@ lb_build_builtin_plain_atomic :: proc(
 		bits_type := lb_builtin_unsigned_type(checker.type_size_of(elem))
 		a := lb_emit_transmute(p, previous, bits_type)
 		b := lb_emit_transmute(p, arg, bits_type)
-		ok := lb_emit_comp(p, checker.Token_Eq, a, b)
+		ok := lb_emit_comp(p, checker.Token_CmpEq, a, b)
 
 		store := lb_create_block(p, "cmpxchg.store")
 		done := lb_create_block(p, "cmpxchg.done")

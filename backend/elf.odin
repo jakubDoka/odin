@@ -2,6 +2,8 @@ package backend
 
 import "../vendored/odin-son/bac"
 import "../vendored/odin-son/utils/arna"
+import "base:runtime"
+import "core:fmt"
 import "core:mem"
 import "core:slice"
 
@@ -58,7 +60,9 @@ emit_elf :: proc(
 	assert(
 		len(procs) <= int(ELF_LIBCALL_BASE) && len(data) <= int(ELF_LIBCALL_BASE),
 	)
-	context.allocator, _ = arna.scrath(allocator)
+	scratch, _ := arna.scrath(allocator)
+	// A failed append would truncate the object or spin in the padding loops.
+	context.allocator = {checked_allocator_proc, &scratch}
 
 	text, rodata: [dynamic]u8
 	proc_off := make([]int, len(procs))
@@ -494,6 +498,36 @@ emit_elf :: proc(
 
 	pad :: proc(buf: ^[dynamic]u8, align: int) {
 		for len(buf) % align != 0 do append(buf, 0)
+	}
+
+	checked_allocator_proc :: proc(
+		data: rawptr,
+		mode: runtime.Allocator_Mode,
+		size, alignment: int,
+		old_memory: rawptr,
+		old_size: int,
+		loc := #caller_location,
+	) -> (
+		[]byte,
+		runtime.Allocator_Error,
+	) {
+		inner := (^runtime.Allocator)(data)
+		bytes, err := inner.procedure(
+			inner.data,
+			mode,
+			size,
+			alignment,
+			old_memory,
+			old_size,
+			loc,
+		)
+		fmt.assertf(
+			err == nil || err == .Mode_Not_Implemented,
+			"ELF emission ran out of scratch memory: %v",
+			err,
+			loc = loc,
+		)
+		return bytes, err
 	}
 
 	eb_bytes :: proc(buf: ^[dynamic]u8, data: []u8) -> int {

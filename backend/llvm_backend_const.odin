@@ -693,7 +693,10 @@ lb_write_array_constant :: proc(
 ) {
 	elem := t.Array.elem
 	stride := int(checker.type_size_of(elem))
-	if value.kind == .ExactValue_String {
+	if value.kind == .ExactValue_String &&
+	   (checker.is_type_u8_array(t) ||
+			   checker.is_type_u16_array(t) ||
+			   checker.is_type_rune_array(t)) {
 		s := value.value_string
 		if stride == 1 {
 			assert(i64(len(s)) <= t.Array.count)
@@ -712,7 +715,7 @@ lb_write_array_constant :: proc(
 		}
 		return
 	}
-	if value.kind == .ExactValue_String16 {
+	if value.kind == .ExactValue_String16 && checker.is_type_u16_array(t) {
 		s := value.value_string16
 		assert(stride == 2 && i64(s.len) <= t.Array.count)
 		copy(image.bytes[offset:][:2 * s.len], ([^]u8)(s.text)[:2 * s.len])
@@ -906,7 +909,13 @@ lb_write_compound :: proc(
 			)
 			assert(sel.entity != nil && !sel.indirect)
 			field_type = t
+			holder: ^Type
 			for index in sel.index {
+				// A field promoted out of a `using` bit_field has no byte offset.
+				if bf := checker.base_type(field_type); bf.kind == .Type_BitField {
+					holder = bf
+					break
+				}
 				field_offset += checker.type_offset_of(
 					field_type,
 					i64(index),
@@ -914,6 +923,21 @@ lb_write_compound :: proc(
 				)
 			}
 			elem = elem.FieldValue.value
+			if holder != nil {
+				tav := checker.type_and_value_of_expr(elem)
+				if tav.mode == .Addressing_Constant {
+					lb_write_bitfield_value(
+						m,
+						image,
+						offset + int(field_offset),
+						holder,
+						int(sel.index[len(sel.index) - 1]),
+						tav.value,
+						cc,
+					)
+				}
+				continue
+			}
 		} else {
 			field_offset = checker.type_offset_of(t, i64(i), &field_type)
 		}
@@ -963,10 +987,6 @@ lb_write_bitfield_compound :: proc(
 	cl: ^checker.AstCompoundLit,
 	cc: lbConstContext,
 ) {
-	backing := checker.core_type(t.BitField.backing_type)
-	word := backing.Array.elem if backing.kind == .Type_Array else backing
-	word_size := int(checker.type_size_of(word))
-	big_endian := checker.type_endian_kind_of(word) == .TypeEndian_Big
 	for elem in cl.elems {
 		assert(elem.kind == .Ast_FieldValue)
 		name := checker.ast_token(elem.FieldValue.field).string
@@ -974,20 +994,44 @@ lb_write_bitfield_compound :: proc(
 		assert(sel.entity != nil && sel.is_bit_field && len(sel.index) == 1)
 		tav := checker.type_and_value_of_expr(elem.FieldValue.value)
 		if tav.mode != .Addressing_Constant do continue
-		field := lb_const_value(m, sel.entity.type, tav.value, cc)
-		bytes := field.static_value.image.bytes
-		field_big_endian :=
-			checker.type_endian_kind_of(sel.entity.type) == .TypeEndian_Big
-		index := sel.index[0]
-		for bit in 0 ..< int(t.BitField.bit_sizes[index]) {
-			src := bit / 8
-			if field_big_endian do src = len(bytes) - 1 - src
-			if bytes[src] & (u8(1) << uint(bit % 8)) == 0 do continue
-			dst_bit := int(t.BitField.bit_offsets[index]) + bit
-			dst := dst_bit / 8
-			if big_endian do dst = (dst / word_size + 1) * word_size - 1 - dst % word_size
-			image.bytes[offset + dst] |= u8(1) << uint(dst_bit % 8)
-		}
+		lb_write_bitfield_value(
+			m,
+			image,
+			offset,
+			t,
+			int(sel.index[0]),
+			tav.value,
+			cc,
+		)
+	}
+}
+
+lb_write_bitfield_value :: proc(
+	m: ^lbModule,
+	image: ^lbDataImage,
+	offset: int,
+	t: ^Type,
+	index: int,
+	value: checker.ExactValue,
+	cc: lbConstContext,
+) {
+	backing := checker.core_type(t.BitField.backing_type)
+	word := backing.Array.elem if backing.kind == .Type_Array else backing
+	word_size := int(checker.type_size_of(word))
+	big_endian := checker.type_endian_kind_of(word) == .TypeEndian_Big
+	field_type := t.BitField.fields[index].type
+	field := lb_const_value(m, field_type, value, cc)
+	bytes := field.static_value.image.bytes
+	field_big_endian :=
+		checker.type_endian_kind_of(field_type) == .TypeEndian_Big
+	for bit in 0 ..< int(t.BitField.bit_sizes[index]) {
+		src := bit / 8
+		if field_big_endian do src = len(bytes) - 1 - src
+		if bytes[src] & (u8(1) << uint(bit % 8)) == 0 do continue
+		dst_bit := int(t.BitField.bit_offsets[index]) + bit
+		dst := dst_bit / 8
+		if big_endian do dst = (dst / word_size + 1) * word_size - 1 - dst % word_size
+		image.bytes[offset + dst] |= u8(1) << uint(dst_bit % 8)
 	}
 }
 

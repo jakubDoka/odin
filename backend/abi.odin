@@ -795,7 +795,8 @@ lb_abi_open_body :: proc(p: ^lbProcedure) {
 	body.saved = p^
 	assert(arna.init(&body.graph, 64 * 1024 * 1024) == nil)
 	assert(arna.init(&body.meta, 64 * 1024 * 1024) == nil)
-	for &temp in body.temps do assert(arna.init(&temp, 64 * 1024 * 1024) == nil)
+	// Graph coloring needs memory quadratic in the live ranges of the procedure.
+	for &temp in body.temps do assert(arna.init(&temp, 1 << 30) == nil)
 
 	p.abi_body = body
 	p.allocator = arna.allocator(&body.meta)

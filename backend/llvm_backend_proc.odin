@@ -696,11 +696,26 @@ lb_build_builtin_simd_proc :: proc(
 		.BuiltinProc_simd_reduce_min        = .Token_Lt,
 		.BuiltinProc_simd_reduce_max        = .Token_Gt,
 	}
+	@(static, rodata)
+	shift_ops := #partial [checker.BuiltinProcId]checker.TokenKind {
+		.BuiltinProc_simd_shl        = .Token_Shl,
+		.BuiltinProc_simd_shr        = .Token_Shr,
+		.BuiltinProc_simd_shl_masked = .Token_Shl,
+		.BuiltinProc_simd_shr_masked = .Token_Shr,
+	}
 	op = lane_ops[builtin_id]
+	shift := shift_ops[builtin_id]
+	// The masked forms follow C and wrap the count instead of saturating.
+	masked :=
+		builtin_id == .BuiltinProc_simd_shl_masked ||
+		builtin_id == .BuiltinProc_simd_shr_masked
 	is_select := builtin_id == .BuiltinProc_simd_select
 	is_msbs := builtin_id == .BuiltinProc_simd_extract_msbs
 	is_mask_extract := is_msbs || builtin_id == .BuiltinProc_simd_extract_lsbs
-	if op == .Token_Invalid && !is_select && !is_mask_extract {
+	if op == .Token_Invalid &&
+	   shift == .Token_Invalid &&
+	   !is_select &&
+	   !is_mask_extract {
 		return lb_unsupported_builtin(p, expr, tv.type, builtin_id, .SIMD)
 	}
 
@@ -788,6 +803,18 @@ lb_build_builtin_simd_proc :: proc(
 		if is_select {
 			z := load_lane(p, ptrs[2], elems[2], i)
 			lane = lb_emit_select(p, x, y, z)
+		} else if shift != .Token_Invalid {
+			if masked {
+				bits := 8 * checker.type_size_of(elems[0]) - 1
+				y = lb_emit_arith(
+					p,
+					.Token_And,
+					y,
+					lb_const_int(p, elems[1], bits),
+					elems[1],
+				)
+			}
+			lane = lb_emit_arith(p, shift, x, y, elems[0])
 		} else {
 			// The pinned comparisons sign-extend their i1 predicates to mask lanes.
 			cond := lb_emit_comp(p, op, x, y)
@@ -1328,22 +1355,21 @@ lb_build_builtin_proc :: proc(
 		return lb_unsupported_builtin(p, expr, tv.type, id, .Frame_Address)
 	case .BuiltinProc_stack_pointer:
 		return lb_unsupported_builtin(p, expr, tv.type, id, .Stack_Address)
-	case .BuiltinProc_x86_cpuid,
-	     .BuiltinProc_x86_xgetbv,
-	     .BuiltinProc_read_cycle_counter,
+	case .BuiltinProc_x86_cpuid, .BuiltinProc_x86_xgetbv:
+		return lb_build_builtin_x86_query(p, args, tv.type, id)
+	case .BuiltinProc_read_cycle_counter,
 	     .BuiltinProc_read_cycle_counter_frequency:
 		return lb_unsupported_builtin(p, expr, tv.type, id, .Inline_Asm)
 	case .BuiltinProc_valgrind_client_request:
-		if !checker.build_context.ODIN_VALGRIND_SUPPORT {
-			x := lb_build_expr(p, args[0])
+		// Valgrind integration is unsupported: outside valgrind the client
+		// request sequence is a no-op that leaves the default in RDX.
+		x := lb_build_expr(p, args[0])
+		if lb_builtin_path_ended(p) do return {}
+		for arg in args[1:] {
+			lb_build_expr(p, arg)
 			if lb_builtin_path_ended(p) do return {}
-			for arg in args[1:] {
-				lb_build_expr(p, arg)
-				if lb_builtin_path_ended(p) do return {}
-			}
-			return lb_emit_conv(p, x, checker.t_uintptr)
 		}
-		return lb_unsupported_builtin(p, expr, tv.type, id, .Inline_Asm)
+		return lb_emit_conv(p, x, checker.t_uintptr)
 	}
 
 	return lb_unsupported_builtin(p, expr, tv.type, id, .Builtin)
@@ -2024,6 +2050,94 @@ lb_build_call_expr_internal :: proc(
 				tv.type,
 			)
 		}
-		return lb_emit_call_value(p, value, call_args, inlining, tailing, sret_dst)
+		result := lb_emit_call_value(
+			p,
+			value,
+			call_args,
+			inlining,
+			tailing,
+			sret_dst,
+		)
+		if proc_entity != nil &&
+		   proc_entity.kind == checker.Entity_Procedure &&
+		   checker.entity_has_deferred_procedure(proc_entity) {
+			lb_add_deferred_procedure_call(p, proc_entity, pt, call_args, result)
+		}
+		return result
 	}
+}
+
+// Odin/src/llvm_backend_proc.cpp:1828-1890
+lb_add_deferred_procedure_call :: proc(
+	p: ^lbProcedure,
+	e: ^checker.Entity,
+	pt: ^checker.TypeProc,
+	args: []lbValue,
+	result: lbValue,
+) {
+	kind := e.Procedure.deferred_procedure.kind
+	deferred := lb_find_procedure_value_from_entity(
+		p.module,
+		e.Procedure.deferred_procedure.entity,
+	)
+
+	by_ptr := false
+	in_args := make([dynamic]lbValue, 0, len(args), p.allocator)
+	for arg, i in args {
+		if i >= int(pt.param_count) ||
+		   pt.params.Tuple.variables[i].kind == checker.Entity_Variable {
+			append(&in_args, arg)
+		}
+	}
+	if kind == checker.DeferredProcedure_in ||
+	   kind == checker.DeferredProcedure_in_out {
+		// NOTE(bill): A deferred procedure takes the arguments as they were at the call, like its results.
+		// An argument passed by address would otherwise be read at the end of the scope.
+		for &arg in in_args {
+			if lb_is_plain_load(p, arg) {
+				lb_copy_loaded_value_to_local(p, &arg, false)
+			}
+		}
+	}
+
+	result_as_args: [dynamic]lbValue
+	switch kind {
+	case checker.DeferredProcedure_none:
+	case checker.DeferredProcedure_in_by_ptr:
+		by_ptr = true
+		fallthrough
+	case checker.DeferredProcedure_in:
+		result_as_args = in_args
+	case checker.DeferredProcedure_out_by_ptr:
+		by_ptr = true
+		fallthrough
+	case checker.DeferredProcedure_out:
+		result_as_args = lb_value_to_array(p, p.allocator, result)
+	case checker.DeferredProcedure_in_out_by_ptr:
+		by_ptr = true
+		fallthrough
+	case checker.DeferredProcedure_in_out:
+		out_args := lb_value_to_array(p, p.allocator, result)
+		result_as_args = make(
+			[dynamic]lbValue,
+			0,
+			len(in_args) + len(out_args),
+			p.allocator,
+		)
+		append(&result_as_args, ..in_args[:])
+		append(&result_as_args, ..out_args[:])
+	}
+	if by_ptr {
+		for &arg in result_as_args {
+			arg = lb_address_from_load_or_generate_local(p, arg)
+		}
+	}
+
+	lb_add_defer_proc(
+		p,
+		int(p.scope_index),
+		deferred,
+		result_as_args,
+		e.token.pos,
+	)
 }

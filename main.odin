@@ -61,6 +61,7 @@ run :: proc(args: []string) -> int {
 	defer mem.dynamic_arena_destroy(&temporary)
 	context.allocator = mem.dynamic_arena_allocator(&permanent)
 	context.temp_allocator = mem.dynamic_arena_allocator(&temporary)
+	checker.global_permanent_allocator = context.allocator
 
 	checker.init_string_interner()
 	checker.init_global_error_collector()
