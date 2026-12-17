@@ -5,9 +5,16 @@ were confirmed during B6.
 
 | Limitation | Observed in the corpus | Backend workaround |
 |---|---|---|
-| `bac.compact` can write beyond the committed pages of the graph arena after shifting its base pointer. | `hello`, while compiling `runtime::write_write_type` | Emit from the un-compacted graph. The backend frees the graph after emission. |
-| Register allocation indexes phi inputs with `i8`; an input index of 129 or greater can wrap negative and fail the mask lookup at `bac/regalloc/regalloc.odin:1760`. | `hello`, on a scalar return phi with 151 inputs | Lower large value joins through stack slots before optimization. |
-| The SSA store peephole can remove an initializing store when one memory successor overwrites it and another still needs it. | `markdown/wasm_if_loop_in_then` returned exit 7 instead of 139 before the workaround. | Emit typed scalar zero initialization as a byte fill. This covers the observed case; other stores can still reach the faulty peephole. |
+| Fixed in bac: `bac.compact` shifted the graph arena's base pointer without moving its commit and reserve marks, so it wrote beyond the committed pages. The marks now move with the base. | `hello`, while compiling `runtime::write_write_type` | None; the backend compacts after the target peepholes, as bac's frontend does. |
+| Fixed in bac: register allocation indexed phi inputs with `i8`, so an input index of 129 or greater wrapped. The index and the `in_place_slot`/`input_start` metadata are now wide, and the region merge cap is gone. | `hello`, on a scalar return phi with 151 inputs | None; the stack-slot lowering of large joins was removed. |
+| Fixed in bac: the SSA store peephole removed an initializing store when one memory successor overwrote it and another still needed it. It now removes a store only when every memory successor overwrites it or is the single non-aliasing store it continues along. | `markdown/wasm_if_loop_in_then` returned exit 7 instead of 139. | None. |
+| Fixed in bac: the interference graph of coloring register allocation was a live-range-squared bit matrix; for `bac_regalloc::regalloc_round` with `Mem_Opt` its allocation failed silently and all interference edges were dropped. It is now a deduplicated edge list. | Stage 1 built with `Mem_Opt` crashed compiling `hello`. | None. |
+| Fixed in bac: a range that failed to color only because the round ran out of stack slots was split at every definition and use, while the slot mask only doubled per round, so splits of splits grew geometrically (about 117k live ranges). Such ranges are no longer split, and the next round asks for enough slots for the round's peak liveness. | `bac_regalloc::regalloc_round` with `Mem_Opt`. | None. With inlining, the per-procedure scratch arenas reserve 8 GiB (`backend/abi.odin`, LIMIT): the inlined `check_builtin_procedure` needs more than 1 GiB for its interference edges. |
+| Fixed in bac: the loop tree builder attributed an exit found inside an inner loop only to that inner loop, so the enclosing loop stayed infinite or took a finished sibling as parent; GCM's push-down of loop phi back-edge values ignored anti-dependences; loop rotation asserted when a moved node became identical to one in the header; the rotation's backward use walk was exponential in the joins between loop exit and use. | Nested loops with `Loop_Opt`; `slice.sort` on `[]u64` with `Mem_Opt` and `Loop_Opt`; `checker::check_value_decl_stmt` with inlining. | None. |
+| Fixed in bac: inlining took the first output of a stack-argument `Local` as its address, and inlined unreachable calls by cloning a second entry. | `-dev-inline`: seven-argument `"c"` procedure; `slice.sort` on `[]u32`. | None. |
+| Fixed in bac: `Mem_Opt` walked the memory paths of a split one after another, each starting from the previous path's end scope, so one path's loop state leaked into the next; it also asserted when first run on loops `Loop_Opt` had rotated. Each path now starts from the split's scope, and the merge takes only the slots a path stored to. The memory peephole also left a merge with no inputs when every input was an untouched thread. | `-dev-inline` with `Mem_Opt`: `bac_wasm::pre_regalloc_hook.collect_meta`; `runtime::default_hasher_fixed`. | None. |
+| `Mem_Opt` run again on a graph into which `Mem_Opt`'d callees were inlined lets a load from a branch reach code that branch does not dominate. | `-dev-inline` with `Mem_Opt` before and after inlining: a map lookup program (`gcm.odin:958`). | With inlining, `Mem_Opt` runs once on the inlined graph, before emission (LIMIT). |
+| `ssa.add_store` drops the control input of stores to stack and global addresses. When such stores are anchored only by a block's memory phi with identical inputs, the phi folds, the region merges into its successor, and scheduling hoists the stores above the branch that guarded them. | `checker::check_proc_group_decl` in the self-compile, through a multi-value `case 2, 3:` body, once locals became per-variable `Local`s. | Create stores with `bac.add_store` and the block's control, including the ABI argument and result pieces (`lb_abi_store_part`). |
 | amd64 `V128 → I16` `Simd_Reduce_Add_Bisect` drops lanes 6 and 7. The second shuffle reads the original input instead of the partial sums. | `markdown/exhaustive_simd_accs` exercises the frontend's alternative 16-bit reduction path. | Reduce integer lanes at their original width in the frontend. |
 
 ### Direct reproductions
@@ -22,11 +29,11 @@ timeout -k 5s 300s ./reproduce wide-phi
 timeout -k 5s 300s ./reproduce fork
 ```
 
-`compact` terminates with SIGSEGV in `bac.shallow_clone`; `wide-phi` terminates
-with SIGILL after the register allocator assertion. `fork` reaches the
-reproduction's assertion because the `yes` branch's store no longer depends
-on the initialization of `x`, although the load after the join reads `x`.
-None of the cases imports `odinc2`.
+All three cases now exit 0. They reproduced limitations marked fixed above:
+`compact` terminated with SIGSEGV in `bac.shallow_clone`, `wide-phi` hit the
+register allocator's `i8` input index, and `fork` showed the store peephole
+dropping the `yes` branch's dependency on the initialization of `x`. None of the cases imports
+`odinc2`.
 
 ```odin
 package repro

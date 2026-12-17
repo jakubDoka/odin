@@ -353,9 +353,13 @@ execute_stage :: proc(
 		fmt.fprintf(os.stderr, "%s: %q\n", label, command)
 	}
 
-	state, termination_data, diagnostics, err := os.process_exec(
-		{command = wrapped[:]},
-		context.allocator,
+	// process_exec polls the pipes in a busy loop, so the worker reports through files.
+	status_path := fmt.aprintf("%s/%s-%s.status", scratch, role, stage)
+	harness_path := fmt.aprintf("%s/%s-%s.harness", scratch, role, stage)
+	state, termination_data, diagnostics, err := wait_worker(
+		wrapped[:],
+		status_path,
+		harness_path,
 	)
 	if err != nil || state.exit_code != 0 || state.signal != 0 {
 		fmt.fprintf(os.stderr, "%s could not complete: %q\n", label, command)
@@ -429,6 +433,29 @@ execute_stage :: proc(
 		show_output("stderr", result.stderr)
 	}
 	return result, .Failed if failed else .Ok
+
+	wait_worker :: proc(
+		command: []string,
+		status_path, harness_path: string,
+	) -> (
+		state: os.Process_State,
+		status, diagnostics: []byte,
+		err: os.Error,
+	) {
+		status_file := os.create(status_path) or_return
+		defer os.close(status_file)
+		harness_file := os.create(harness_path) or_return
+		defer os.close(harness_file)
+
+		worker := os.process_start(
+			{command = command, stdout = status_file, stderr = harness_file},
+		) or_return
+		state = os.process_wait(worker) or_return
+
+		status = os.read_entire_file(status_path, context.allocator) or_return
+		diagnostics = os.read_entire_file(harness_path, context.allocator) or_return
+		return
+	}
 }
 
 // Keep timeout's status and diagnostics separate from the child's raw wait status and streams.

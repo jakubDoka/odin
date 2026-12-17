@@ -3,6 +3,7 @@ package backend
 import "../checker"
 import "base:runtime"
 import "core:fmt"
+import "core:os"
 import "core:slice"
 import "core:strings"
 
@@ -1835,6 +1836,26 @@ lb_generate_procedures :: proc(gen: ^lbGenerator, do_threading: bool) {
 // 3139–3145. B5: driver generates pending procedure bodies in the serial pass.
 lb_generate_queued_procedures_worker_proc :: proc(data: rawptr) -> int {
 	m := cast(^lbModule)data
+	if len(dev_first_procs) != 0 {
+		lowered := 0
+		seen := make(map[^lbProcedure]bool, 16, m.allocator)
+		// Rescan so matches queued while lowering others are picked up too.
+		for found := true; found; {
+			found = false
+			for j := 0; j < len(m.procedures_to_generate); j += 1 {
+				p := m.procedures_to_generate[j]
+				if p in seen || !lb_dev_first_matches(p.name) do continue
+				seen[p] = true
+				lb_generate_procedure(m, p)
+				lowered += 1
+				found = true
+			}
+		}
+		if dev_only_procs && lowered != 0 {
+			fmt.eprintfln("odinc2: lowered %d matching procedures; no object written", lowered)
+			os.exit(0)
+		}
+	}
 	i := 0
 	for i < len(m.procedures_to_generate) {
 		p := m.procedures_to_generate[i]
@@ -2070,6 +2091,7 @@ lb_generate_code :: proc(gen: ^lbGenerator) -> bool {
 		lb_create_main_procedure(m, gen.startup_runtime, gen.cleanup_runtime)
 	}
 	lb_generate_procedures(gen, false)
+	if .Inline in m.abi_opt_flags do lb_inline_and_optimize(m)
 	lb_add_foreign_library_paths(gen)
 	registry_ok := lb_report_unsupported(m)
 	return registry_ok && !checker.any_errors()

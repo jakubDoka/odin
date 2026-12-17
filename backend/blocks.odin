@@ -240,13 +240,6 @@ lb_seal_blocks :: proc(p: ^lbProcedure) {
 		}
 	}
 
-	wide_phi_rewrites: [dynamic][2]bac.Node_ID
-	for b in ordered {
-		if len(b.incoming) > 120 && len(b.phis) != 0 {
-			store_wide_phis(p, b, &wide_phi_rewrites)
-		}
-	}
-
 	if p.exit.visited {
 		args := [4]bac.Node_ID{p.exit.ctrl, p.exit.mem, 0, 0}
 		count := 2
@@ -284,8 +277,8 @@ lb_seal_blocks :: proc(p: ^lbProcedure) {
 			else do append(&forward, e)
 		}
 		assert(len(forward) != 0)
-		forward_edges := group_edges(ir, b, forward[:])
-		back_edges := group_edges(ir, b, back[:])
+		forward_edges := forward[:]
+		back_edges := back[:]
 
 		if b.is_loop {
 			bac.set_input(
@@ -328,10 +321,6 @@ lb_seal_blocks :: proc(p: ^lbProcedure) {
 				&final_phis,
 			)
 		}
-	}
-
-	for rewrite in wide_phi_rewrites {
-		bac.subsume(ir, rewrite[1], rewrite[0])
 	}
 
 	// Collapse value placeholders before their one-input control placeholders.
@@ -402,71 +391,5 @@ lb_seal_blocks :: proc(p: ^lbProcedure) {
 		inputs[0] = ctrl
 		for e, i in edges do inputs[i + 1] = edge_value(e, phi)
 		return bac.add_raw(ir, "lmerge", u16(bac.Node_Type.Phi), dt, inputs)
-	}
-
-	store_wide_phis :: proc(
-		p: ^lbProcedure,
-		block: ^lbBlock,
-		rewrites: ^[dynamic][2]bac.Node_ID,
-	) {
-		// Target peepholes flatten grouped Regions, so keep large value joins out
-		// of register allocation even after the control graph is simplified.
-		ir := &p.ir
-		for phi in block.phis {
-			slot := lb_add_local(p, "wide.phi", phi.value.type)
-			for edge in block.incoming {
-				if !edge.enabled || !edge.from.visited do continue
-				store := ssa.add_store(
-					ir,
-					"phi.store",
-					edge.ctrl,
-					edge.mem,
-					slot.node,
-					edge_value(edge, phi),
-				)
-				edge.mem = lb_retain(p, store)
-			}
-			load := ssa.add_load(
-				ir,
-				"phi.load",
-				lb_scalar_dt(phi.value.type),
-				block.head,
-				block.memory,
-				slot.node,
-			)
-			append(rewrites, {phi.value.node, load})
-			phi.value.node = lb_retain(p, load)
-		}
-		clear(&block.phis)
-	}
-
-	group_edges :: proc(
-		ir: ^bac.Proc,
-		block: ^lbBlock,
-		edges: []^lbEdge,
-	) -> []^lbEdge {
-		// bac's allocator indexes phi uses with signed eight-bit arithmetic.
-		MAX_INPUTS :: 64
-		edges := edges
-		for len(edges) > MAX_INPUTS {
-			groups := make([]^lbEdge, (len(edges) + MAX_INPUTS - 1) / MAX_INPUTS)
-			for &group, i in groups {
-				start := i * MAX_INPUTS
-				part := edges[start:min(start + MAX_INPUTS, len(edges))]
-				ctrl := merge_control(ir, part, "group.control")
-				group = new(lbEdge)
-				group.ctrl = ctrl
-				group.mem = merge_value(ir, ctrl, part, nil)
-				for phi in block.phis {
-					value := merge_value(ir, ctrl, part, phi)
-					phi.incoming[group] = {
-						node = value,
-						type = phi.value.type,
-					}
-				}
-			}
-			edges = groups
-		}
-		return edges
 	}
 }

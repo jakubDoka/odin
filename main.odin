@@ -14,6 +14,10 @@ Command_Flags :: struct {
 	out:                       string,
 	plain_atomics:             bool,
 	odin_swiftself:            bool `usage:"Pass the Odin context in R13 instead of using the pinned Odin ABI"`,
+	dev_first_proc:            [dynamic]string `usage:"Lower procedures whose name contains this before all others (repeatable)"`,
+	dev_only_procs:            bool `usage:"With -dev-first-proc, stop after lowering the matching procedures, before inlining; writes no object"`,
+	dev_inline:                bool `usage:"Inline direct calls after lowering all procedures"`,
+	dev_opt:                   string `usage:"Replace the bac pass set: comma-separated Opt_Flag names (Sccp,Local_Peeps,Mem_Opt,Loop_Opt,Widen,Inline) or none"`,
 	unsupported:               string,
 	file:                      bool,
 	no_entry_point:            bool,
@@ -139,9 +143,13 @@ run :: proc(args: []string) -> int {
 	   options.out != "" ||
 	   options.plain_atomics ||
 	   options.odin_swiftself ||
+	   len(options.dev_first_proc) != 0 ||
+	   options.dev_only_procs ||
+	   options.dev_inline ||
+	   options.dev_opt != "" ||
 	   options.unsupported != "" {
 		fmt.eprintln(
-			"-build-mode, -out, -plain-atomics, -odin-swiftself and -unsupported are build flags",
+			"-build-mode, -out, -plain-atomics, -odin-swiftself, -dev-first-proc, -dev-only-procs, -dev-inline, -dev-opt and -unsupported are build flags",
 		)
 		return 1
 	}
@@ -222,6 +230,10 @@ run :: proc(args: []string) -> int {
 			context.allocator,
 			bc.build_paths[checker.BuildPath_Output],
 		)
+		backend.dev_first_procs = options.dev_first_proc[:]
+		backend.dev_only_procs = options.dev_only_procs
+		backend.dev_inline = options.dev_inline
+		backend.dev_opt = options.dev_opt
 		if !backend.build_object(
 			c,
 			out,

@@ -484,20 +484,32 @@ lb_abi_store_part :: proc(
 	arg: lbAbiValue,
 	part: lbAbiPiece,
 ) {
+	// Like ssa.add_arbitrary_store, but keeping the block control on the stores
+	// (BLOCKERS.md: control-less stack stores can be hoisted out of their block).
+	ir := &p.ir
 	b := lb_current_block(p)
-	b.mem = lb_retain(
-		p,
-		ssa.add_arbitrary_store(
-			&p.ir,
-			b.ctrl,
-			b.mem,
-			addr,
-			node,
-			int(checker.type_size_of(arg.type)),
-			part.offset,
-			part.dt,
-		),
+	size := min(
+		int(checker.type_size_of(arg.type)) - part.offset,
+		bac.DT_SIZE[part.dt],
 	)
+	if bac.DT_SIZE[part.dt] == size {
+		dst := ssa.add_field_offset(ir, addr, part.offset)
+		b.mem = bac.add_store(ir, "abi.store", b.ctrl, b.mem, dst, node)
+	} else {
+		unit := part.dt
+		for offset := 0; offset < size; offset += bac.DT_SIZE[unit] {
+			for bac.DT_SIZE[unit] + offset > size {
+				unit = bac.Node_Datatype(u8(unit) - 1)
+				assert(unit != .Void)
+			}
+			shift := bac.add_c_int(ir, "abi.shoff", .I64, i64(offset * 8))
+			bits := bac.add_bin_op(ir, "abi.sh", .U_Shr, .I64, node, shift)
+			piece := bac.add_un_op(ir, "abi.piece", .U_Conv, unit, bits)
+			dst := ssa.add_field_offset(ir, addr, part.offset + offset)
+			b.mem = bac.add_store(ir, "abi.store", b.ctrl, b.mem, dst, piece)
+		}
+	}
+	b.mem = lb_retain(p, b.mem)
 }
 
 lb_abi_extend :: proc(p: ^lbProcedure, value: lbValue) -> lbValue {
@@ -525,6 +537,7 @@ lb_abi_call :: proc(
 	callee: lbValue,
 	args: []lbValue,
 	sret_dst: ^lbValue,
+	inlining := checker.ProcInlining_none,
 ) -> lbValue {
 	if p.current == nil || p.current.terminated do return {}
 	assert(callee.node != 0 && !callee.is_address)
@@ -631,6 +644,15 @@ lb_abi_call :: proc(
 		extra.imported =
 			p.module != nil && p.module.elf_procs[symbol.idx].binding == .Undefined
 		regs[2] = bac.find_or_create_node(&p.ir, .Sym)
+		if p.abi_body != nil && .Inline in p.module.abi_opt_flags &&
+		   inlining != checker.ProcInlining_none {
+			// Compaction replaces call-node IDs, so a no-inline site vetoes the pair.
+			hints := &p.abi_body.inline_hints
+			if hints^ == nil do hints^ = make(map[u32]checker.ProcInlining, p.module.allocator)
+			if hints^[symbol.idx] != checker.ProcInlining_no_inline {
+				hints^[symbol.idx] = inlining
+			}
+		}
 	} else {
 		append(&regs, callee.node)
 	}
@@ -782,10 +804,26 @@ lb_abi_create_return_phis :: proc(p: ^lbProcedure) {
 }
 
 lbAbiBodyStorage :: struct {
-	saved: lbProcedure,
-	graph: arna.Allocator,
-	meta:  arna.Allocator,
-	temps: arna.Temps,
+	saved:        lbProcedure,
+	graph:        arna.Allocator,
+	meta:         arna.Allocator,
+	temps:        arna.Temps,
+	inline_hints: map[u32]checker.ProcInlining,
+}
+
+lb_abi_init_body_storage :: proc(body: ^lbAbiBodyStorage) {
+	assert(arna.init(&body.graph, 64 * 1024 * 1024) == nil)
+	assert(arna.init(&body.meta, 64 * 1024 * 1024) == nil)
+	// LIMIT: reserved only. Graph coloring keeps its interference edge list here, and
+	// procedures grown by inlining (check_builtin_procedure, ~100k nodes) outgrow 1 GiB;
+	// the allocator asserts if even this is exceeded.
+	for &temp in body.temps do assert(arna.init(&temp, 1 << 33) == nil)
+}
+
+lb_abi_destroy_body_storage :: proc(body: ^lbAbiBodyStorage) {
+	arna.destroy(&body.graph)
+	arna.destroy(&body.meta)
+	for &temp in body.temps do arna.destroy(&temp)
 }
 
 lb_abi_open_body :: proc(p: ^lbProcedure) {
@@ -793,11 +831,7 @@ lb_abi_open_body :: proc(p: ^lbProcedure) {
 	m := p.module
 	body := new(lbAbiBodyStorage, m.allocator)
 	body.saved = p^
-	assert(arna.init(&body.graph, 64 * 1024 * 1024) == nil)
-	assert(arna.init(&body.meta, 64 * 1024 * 1024) == nil)
-	// Graph coloring needs memory quadratic in the live ranges of the procedure.
-	for &temp in body.temps do assert(arna.init(&temp, 1 << 30) == nil)
-
+	lb_abi_init_body_storage(body)
 	p.abi_body = body
 	p.allocator = arna.allocator(&body.meta)
 	p.abi_parent = m.curr_procedure
@@ -815,7 +849,27 @@ lb_abi_close_body :: proc(p: ^lbProcedure) {
 	m := p.module
 	body := p.abi_body
 	assert(body != nil && m.curr_procedure == p)
-	lb_finish_procedure(p, m.abi_opt_flags)
+	if .Inline in m.abi_opt_flags {
+		// LIMIT: bac's Mem_Opt cannot yet re-walk the memory threads it built once they
+		// are inlined into another graph (a value then escapes its branch), so it runs
+		// once on the inlined graph.
+		lb_finish_procedure(p, m.abi_opt_flags - LB_INLINE_DEFERRED_OPTS)
+		lb_save_inline_proc(p)
+	} else {
+		lb_finish_procedure(p, m.abi_opt_flags)
+		lb_abi_emit_body(p)
+	}
+
+	m.curr_procedure = p.abi_parent
+	body.saved.children = p.children
+	body.saved.is_done = true
+	p^ = body.saved
+	lb_abi_destroy_body_storage(body)
+	free(body, m.allocator)
+}
+
+lb_abi_emit_body :: proc(p: ^lbProcedure) {
+	m := p.module
 	arenas: [6]arna.Allocator
 	for &arena in arenas do assert(arna.init(&arena, 16 * 1024 * 1024) == nil)
 	out := lb_emit_proc_code(
@@ -831,13 +885,4 @@ lb_abi_close_body :: proc(p: ^lbProcedure) {
 	out.dbg_locs = slice.clone(out.dbg_locs, m.allocator)
 	m.elf_procs[p.value.id].out = out
 	for &arena in arenas do arna.destroy(&arena)
-
-	m.curr_procedure = p.abi_parent
-	body.saved.children = p.children
-	body.saved.is_done = true
-	p^ = body.saved
-	arna.destroy(&body.graph)
-	arna.destroy(&body.meta)
-	for &temp in body.temps do arna.destroy(&temp)
-	free(body, m.allocator)
 }

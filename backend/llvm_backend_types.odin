@@ -123,6 +123,7 @@ lbModule :: struct {
 	map_info_map:                          ck.PtrMap(u64, lbSymbol), // address of runtime.Map_Info
 	exact_value_compound_literal_addr_map: ck.PtrMap(^ck.Ast, lbSymbol), // Key: Ast_CompoundLit
 	elf_procs:                             [dynamic]Elf_Proc,
+	inline_procs:                          [dynamic]lbInlineProc,
 	abi_opt_flags:                         bac.Opt_Flags,
 	abi_regalloc_mode:                     bac.Regalloc_Mode,
 	elf_data:                              [dynamic]Elf_Data,

@@ -14,7 +14,7 @@ lb_init_generator :: proc(gen: ^lbGenerator, c: ^checker.Checker) -> bool {
 	m.info = gen.info
 	m.module_name = checker.build_context.ODIN_BUILD_PROJECT_NAME
 	m.allocator = context.allocator
-	m.abi_opt_flags = {.Sccp}
+	m.abi_opt_flags = {.Sccp, .Local_Peeps, .Mem_Opt, .Loop_Opt, .Widen}
 	m.abi_regalloc_mode = .with_coloring
 	m.procedures_to_generate.allocator = m.allocator
 	m.global_procedures_to_create.allocator = m.allocator

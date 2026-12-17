@@ -34,9 +34,6 @@ lbProcedure :: struct {
 	entry, current, exit: ^lbBlock,
 	result:               ^lbPhi,
 	root_mem:             bac.Node_ID,
-	frame_local:          bac.Node_ID,
-	frame_base:           bac.Node_ID,
-	frame_size:           i64,
 	retained:             [dynamic]bac.Node_ID,
 	load_addresses:       map[bac.Node_ID]lbAddr,
 	address_info:         map[bac.Node_ID]lbAddressInfo,
@@ -716,7 +713,7 @@ lb_copy_memory :: proc(
 			addr := ssa.add_field_offset(&p.ir, dst.node, offsets[i])
 			b.mem = lb_retain(
 				p,
-				ssa.add_store(&p.ir, "copy.store", b.ctrl, b.mem, addr, values[i]),
+				bac.add_store(&p.ir, "copy.store", b.ctrl, b.mem, addr, values[i]),
 			)
 		}
 	}
@@ -766,7 +763,7 @@ lb_copy_memory :: proc(
 		)
 		b.mem = lb_retain(
 			p,
-			ssa.add_store(&p.ir, "copy.store", b.ctrl, b.mem, dst_addr, byte),
+			bac.add_store(&p.ir, "copy.store", b.ctrl, b.mem, dst_addr, byte),
 		)
 		backedge := lb_emit_jump(p, header)
 		lb_add_phi_incoming(index_phi, backedge, next)
@@ -889,7 +886,7 @@ lb_emit_simd_arith :: proc(
 	b := lb_current_block(p)
 	b.mem = lb_retain(
 		p,
-		ssa.add_store(&p.ir, "simd.store", b.ctrl, b.mem, slot.node, value),
+		bac.add_store(&p.ir, "simd.store", b.ctrl, b.mem, slot.node, value),
 	)
 	return {node = slot.node, type = type, is_address = true}
 }
@@ -1798,27 +1795,13 @@ lb_add_local_aligned :: proc(
 
 	size := max(checker.type_size_of(type), 1)
 	node: bac.Node_ID
-	if alignment <= 16 {
-		// Individually aligned addresses create long-lived register ranges.
-		if p.frame_local == 0 {
-			p.frame_local = bac.add_local(&p.ir, "frame", p.root_mem)
-			p.frame_base = lb_retain(
-				p,
-				aligned_local_address(p, "frame", p.frame_local, 16),
-			)
-		}
-		offset := (p.frame_size + alignment - 1) & -alignment
-		p.frame_size = offset + size
-		assert(p.frame_size <= i64(max(i32)) - 15)
-		bac.set_local_size(&p.ir, p.frame_local, i32(p.frame_size + 15))
-		if offset == 0 {
-			node = p.frame_base
-		} else {
-			off := bac.add_c_int(&p.ir, "frame.off", .I64, offset)
-			node = bac.add_bin_op(&p.ir, name, .Add, .I64, p.frame_base, off)
-		}
+	// bac places a local of size S at a multiple of min(16, 2^ctz(S)).
+	if alignment <= min(16, size & -size) {
+		assert(size <= i64(max(i32)))
+		local := bac.add_local(&p.ir, name, p.root_mem)
+		bac.set_local_size(&p.ir, local, i32(size))
+		node = bac.add_local_addr(&p.ir, name, local)
 	} else {
-		// bac packs stack slots without rounding individual offsets.
 		assert(size + alignment - 1 <= i64(max(i32)) - 7)
 		local := bac.add_local(&p.ir, name, p.root_mem)
 		bac.set_local_size(&p.ir, local, i32(size + alignment - 1))
@@ -2057,9 +2040,11 @@ lb_emit_store :: proc(p: ^lbProcedure, addr: lbAddr, value: lbValue) {
 		)
 		return
 	}
+	// ssa.add_store drops the control of stack and global stores, and bac then
+	// hoists them out of a case body once its memory phi folds (BLOCKERS.md).
 	b.mem = lb_retain(
 		p,
-		ssa.add_store(&p.ir, "store", b.ctrl, b.mem, addr.node, value.node),
+		bac.add_store(&p.ir, "store", b.ctrl, b.mem, addr.node, value.node),
 	)
 }
 
@@ -2124,7 +2109,7 @@ lb_emit_call_value :: proc(
 	tailing := checker.ProcTailing_none,
 	sret_dst: ^lbValue = nil,
 ) -> lbValue {
-	return lb_abi_call(p, value, args, sret_dst)
+	return lb_abi_call(p, value, args, sret_dst, inlining)
 }
 
 lb_emit_return :: proc(p: ^lbProcedure, value: lbValue = {}) {
@@ -2144,9 +2129,13 @@ lb_finish_procedure :: proc(p: ^lbProcedure, flags: bac.Opt_Flags) {
 	for scope in p.retained do bac.unpin(&p.ir, scope)
 	p.finished = true
 	p.ir.opt_flags = flags &~ {.Inline}
+	lb_optimize_graph(&p.ir)
+}
+
+lb_optimize_graph :: proc(ir: ^bac.Proc) {
 	hints := amd64.OPT_HINTS
 	hints.select_types = {}
-	ssa.opt({&p.ir, hints})
+	ssa.opt({ir, hints})
 }
 
 lb_emit_proc_code :: proc(
@@ -2158,6 +2147,7 @@ lb_emit_proc_code :: proc(
 	context.allocator, _ = arna.scrath(p.allocator)
 	p.ir.node_spec = &amd64.SPEC
 	bac.apply_peeps({prc = &p.ir})
+	bac.compact(&p.ir)
 
 	cc_table: [LB_AMD64_SWIFTSELF_CC + 1]bac.Call_Conv
 	copy(cc_table[:], amd64.CC_TABLE[:])
