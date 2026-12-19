@@ -19,8 +19,6 @@ lbInlineProc :: struct {
 	call_hints: map[u32]checker.ProcInlining,
 }
 
-LB_INLINE_DEFERRED_OPTS :: bac.Opt_Flags{.Mem_Opt}
-
 lb_save_inline_proc :: proc(p: ^lbProcedure) {
 	m := p.module
 	id := p.value.id
@@ -218,10 +216,6 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 				value             = {.Proc, u32(id), nil},
 				abi_function_type = &ft,
 			},
-		}
-		if m.abi_opt_flags & LB_INLINE_DEFERRED_OPTS != {} {
-			p.ir.opt_flags = m.abi_opt_flags - {.Inline}
-			lb_optimize_graph(&p.ir)
 		}
 		lb_abi_emit_body(&p)
 	}

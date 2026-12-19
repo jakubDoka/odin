@@ -814,10 +814,7 @@ lbAbiBodyStorage :: struct {
 lb_abi_init_body_storage :: proc(body: ^lbAbiBodyStorage) {
 	assert(arna.init(&body.graph, 64 * 1024 * 1024) == nil)
 	assert(arna.init(&body.meta, 64 * 1024 * 1024) == nil)
-	// LIMIT: reserved only. Graph coloring keeps its interference edge list here, and
-	// procedures grown by inlining (check_builtin_procedure, ~100k nodes) outgrow 1 GiB;
-	// the allocator asserts if even this is exceeded.
-	for &temp in body.temps do assert(arna.init(&temp, 1 << 33) == nil)
+	for &temp in body.temps do assert(arna.init(&temp, 1 << 30) == nil)
 }
 
 lb_abi_destroy_body_storage :: proc(body: ^lbAbiBodyStorage) {
@@ -849,14 +846,10 @@ lb_abi_close_body :: proc(p: ^lbProcedure) {
 	m := p.module
 	body := p.abi_body
 	assert(body != nil && m.curr_procedure == p)
+	lb_finish_procedure(p, m.abi_opt_flags)
 	if .Inline in m.abi_opt_flags {
-		// LIMIT: bac's Mem_Opt cannot yet re-walk the memory threads it built once they
-		// are inlined into another graph (a value then escapes its branch), so it runs
-		// once on the inlined graph.
-		lb_finish_procedure(p, m.abi_opt_flags - LB_INLINE_DEFERRED_OPTS)
 		lb_save_inline_proc(p)
 	} else {
-		lb_finish_procedure(p, m.abi_opt_flags)
 		lb_abi_emit_body(p)
 	}
 
