@@ -506,8 +506,7 @@ check_assignment_variable :: proc(
 		}
 	}
 	if e != nil && used {
-		e.flags |= EntityFlag_Used
-	}
+		sync.atomic_or(&e.flags, EntityFlag_Used)}
 	assignment_type := lhs.type
 	if rhs.mode == .Addressing_Type && is_type_polymorphic(rhs.type) {
 		t := type_to_string(rhs.type)
@@ -774,7 +773,7 @@ check_label :: proc(ctx: ^CheckerContext, label, parent: ^Ast) {
 		parent,
 	)
 	add_entity(ctx, ctx.scope, l.name, e)
-	e.parent_proc_decl = ctx.curr_proc_decl
+	sync.atomic_store(&e.parent_proc_decl, ctx.curr_proc_decl)
 	if ok {
 		bl := BlockLabel{name, label}
 		append(&ctx.decl.proc_.labels, bl)
@@ -1183,7 +1182,7 @@ check_unroll_range_stmt :: proc(
 					type,
 					EntityState_Resolved,
 				)
-				entity.flags |= EntityFlag_Value
+				sync.atomic_or(&entity.flags, EntityFlag_Value)
 				add_entity_definition(&ctx.checker.info, name, entity)
 			} else {
 				pos := found.token.pos
@@ -1209,8 +1208,7 @@ check_unroll_range_stmt :: proc(
 
 		if type == nil {
 			entity.type = t_invalid
-			entity.flags |= EntityFlag_Used
-		}
+			sync.atomic_or(&entity.flags, EntityFlag_Used)}
 	}
 
 	for i in 0 ..< entity_count {
@@ -1749,9 +1747,9 @@ check_type_switch_stmt :: proc(
 				case_type,
 				EntityState_Resolved,
 			)
-			tag_var.flags |= EntityFlag_Used
-			tag_var.flags |= EntityFlag_SwitchValue
-			if !is_reference {tag_var.flags |= EntityFlag_Value}
+			sync.atomic_or(&tag_var.flags, EntityFlag_Used)
+			sync.atomic_or(&tag_var.flags, EntityFlag_SwitchValue)
+			if !is_reference {sync.atomic_or(&tag_var.flags, EntityFlag_Value)}
 			add_entity(ctx, ctx.scope, lhs, tag_var)
 			add_entity_use(ctx, lhs, tag_var)
 			add_implicit_entity(ctx, stmt, tag_var)
@@ -2326,16 +2324,14 @@ check_range_stmt :: proc(ctx: ^CheckerContext, node: ^Ast, mod_flags: u32) {
 					EntityState_Resolved,
 				)
 				if !is_range {
-					entity.flags |= EntityFlag_ForValue
-				}
-				entity.flags |= EntityFlag_Value
-				entity.identifier = name
+					sync.atomic_or(&entity.flags, EntityFlag_ForValue)}
+				sync.atomic_or(&entity.flags, EntityFlag_Value)
+				sync.atomic_store(&entity.identifier, name)
 				entity.Variable.for_loop_parent_type = type_of_expr(expr)
 
 				if is_addressed {
 					if is_possibly_addressable && i == addressable_index {
-						entity.flags &~= EntityFlag_Value
-					} else {
+						sync.atomic_and(&entity.flags, ~u64(EntityFlag_Value))} else {
 						idx_name :=
 							is_map ? "key" : (is_bit_set || i == 0) ? "element" : "index"
 						error(
@@ -2348,8 +2344,7 @@ check_range_stmt :: proc(ctx: ^CheckerContext, node: ^Ast, mod_flags: u32) {
 				}
 				if is_soa {
 					if i == 0 {
-						entity.flags |= EntityFlag_SoaPtrField
-					}
+						sync.atomic_or(&entity.flags, EntityFlag_SoaPtrField)}
 				}
 
 				add_entity_definition(&ctx.checker.info, name, entity)
@@ -2369,15 +2364,14 @@ check_range_stmt :: proc(ctx: ^CheckerContext, node: ^Ast, mod_flags: u32) {
 
 		if entity == nil {
 			entity = alloc_entity_dummy_variable(builtin_pkg.scope, ast_token(name))
-			entity.identifier = name // might not be an identifier
+			sync.atomic_store(&entity.identifier, name) // might not be an identifier
 		}
 
 		append(&entities, entity)
 
 		if type == nil {
 			entity.type = t_invalid
-			entity.flags |= EntityFlag_Used
-		}
+			sync.atomic_or(&entity.flags, EntityFlag_Used)}
 	}
 
 	for e in entities {
@@ -2433,7 +2427,7 @@ check_value_decl_stmt :: proc(
 			}
 			if found == nil {
 				entity = alloc_entity_variable(ctx.scope, token, nil)
-				entity.identifier = name
+				sync.atomic_store(&entity.identifier, name)
 				add_semantic_ident(ctx.info, name, entity, true)
 				add_semantic_attributes(ctx.info, entity, &vd.attributes)
 				fl := ctx.foreign_context.curr_library
@@ -2455,7 +2449,7 @@ check_value_decl_stmt :: proc(
 		}
 		if entity ==
 		   nil {entity = alloc_entity_dummy_variable(builtin_pkg.scope, ast_token(name))}
-		entity.parent_proc_decl = ctx.curr_proc_decl
+		sync.atomic_store(&entity.parent_proc_decl, ctx.curr_proc_decl)
 		entities[entity_count] = entity
 		entity_count += 1
 		if name.kind == Ast_Ident {name.Ident.entity = entity}
@@ -2506,9 +2500,9 @@ check_value_decl_stmt :: proc(
 		e := entities[i]
 		assert(e != nil)
 		if (e.flags & EntityFlag_Visited) != 0 {e.type = t_invalid; continue}
-		e.flags |= EntityFlag_Visited
-		e.state = EntityState_InProgress
-		if e.type == nil {e.type = init_type; e.state = EntityState_Resolved}
+		sync.atomic_or(&e.flags, EntityFlag_Visited)
+		sync.atomic_store(&e.state, EntityState_InProgress)
+		if e.type == nil {e.type = init_type; sync.atomic_store(&e.state, EntityState_Resolved)}
 		ac.link_name = handle_link_name(
 			ctx,
 			e.token,
@@ -2518,13 +2512,13 @@ check_value_decl_stmt :: proc(
 		)
 		if len(ac.link_name) > 0 {e.Variable.link_name = ac.link_name}
 		e.Variable.custom_align = ac.align
-		e.flags &~= EntityFlag_Static
+		sync.atomic_and(&e.flags, ~u64(EntityFlag_Static))
 		if ac.is_static {
 			name := e.token.string
 			if name ==
 			   "_" {error(e.token, "The 'static' attribute is not allowed to be applied to '_'")
 			} else {
-				e.flags |= EntityFlag_Static
+				sync.atomic_or(&e.flags, EntityFlag_Static)
 				if ctx.in_defer {error(e.token, "'static' variables cannot be declared within a defer statement")}
 			}
 		}
@@ -2540,7 +2534,7 @@ check_value_decl_stmt :: proc(
 			if name ==
 			   "_" {error(e.token, "The 'thread_local' attribute is not allowed to be applied to '_'")
 			} else {
-				e.flags |= EntityFlag_Static
+				sync.atomic_or(&e.flags, EntityFlag_Static)
 				if ctx.in_defer {error(e.token, "'thread_local' variables cannot be declared within a defer statement")}
 			}
 			if !build_context.no_thread_local {e.Variable.thread_local_model = ac.thread_local_model}
@@ -2622,7 +2616,7 @@ check_value_decl_stmt :: proc(
 							f.type,
 							e.identifier,
 						)
-						uvar.flags |= (e.flags & EntityFlag_Value)
+						sync.atomic_or(&uvar.flags, sync.atomic_load(&e.flags) & EntityFlag_Value)
 						prev := scope_insert(ctx.scope, uvar)
 						if prev !=
 						   nil {error(token, "Namespace collision while 'using' '%s' of: %s", name, prev.token.string); return}

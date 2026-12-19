@@ -2766,7 +2766,7 @@ check_ident :: proc(
 		// compiler_error("How did this happen? type: %s; identifier: %.*s\n", type_to_string(e->type), LIT(name));
 		return nil
 	}
-	e.flags |= EntityFlag_Used
+	sync.atomic_or(&e.flags, EntityFlag_Used)
 	type_ := e.type
 	o.type = type_
 	#partial switch e.kind {
@@ -2800,7 +2800,7 @@ check_ident :: proc(
 			o.type = t_invalid
 			return e
 		}
-		e.flags |= EntityFlag_Used
+		sync.atomic_or(&e.flags, EntityFlag_Used)
 		if type_ == t_invalid {
 			o.type = t_invalid
 			return e
@@ -9689,7 +9689,7 @@ check_call_arguments_single :: proc(
 		if return_on_failure {
 			if !ok {return false}
 		} else {
-			decl.where_clauses_evaluated = true
+			sync.atomic_store(&decl.where_clauses_evaluated, true)
 			if is_type_proc(data.gen_entity.type) {
 				t := base_type(entity_to_use.type)
 				data.result_type = t.Proc.results
@@ -16608,8 +16608,7 @@ check_expr_base_internal :: proc(
 					return kind
 				}
 				if unparen_expr(c.assignment_lhs_hint) == node {
-					c.scope.flags |= ScopeFlag_ContextDefined
-				}
+					sync.atomic_or(&c.scope.flags, ScopeFlag_ContextDefined)}
 
 				if (c.scope.flags & ScopeFlag_ContextDefined) == 0 {
 					error(node, "'context' has not been defined within this scope")

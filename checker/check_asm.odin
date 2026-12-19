@@ -308,7 +308,7 @@ check_asm_template_body_from_entity :: proc(c: ^CheckerContext, e: ^Entity) {
 				continue
 			}
 			scratch := alloc_entity_param(param_scope, i.token, type, false, true)
-			scratch.flags |= EntityFlag_Used
+			sync.atomic_or(&scratch.flags, EntityFlag_Used)
 			if found := scope_insert(param_scope, scratch); found != nil {
 				check_asm_redeclaration_error(i.token, found)
 			}

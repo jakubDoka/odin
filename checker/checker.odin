@@ -324,7 +324,7 @@ create_scope :: proc(info: ^CheckerInfo, parent: ^Scope) -> ^Scope {
 	}
 	if parent != nil &&
 	   (parent.flags & ScopeFlag_ContextDefined) !=
-		   0 {s.flags |= ScopeFlag_ContextDefined}
+		   0 {sync.atomic_or(&s.flags, ScopeFlag_ContextDefined)}
 	return s
 }
 
@@ -339,13 +339,13 @@ create_scope_from_file :: proc(info: ^CheckerInfo, f: ^AstFile) -> ^Scope {
 	)
 	s := create_scope(info, f.pkg.scope)
 	scope_reserve(s, init_elements_capacity)
-	s.flags |= ScopeFlag_File
+	sync.atomic_or(&s.flags, ScopeFlag_File)
 	s.file = f
 	f.scope = s
 	global_context :=
 		f.feature_flags_set &&
 		(f.feature_flags & OptInFeatureFlag_GlobalContext) != 0
-	if global_context {s.flags |= ScopeFlag_ContextDefined} else {s.flags &~= ScopeFlag_ContextDefined}
+	if global_context {sync.atomic_or(&s.flags, ScopeFlag_ContextDefined)} else {sync.atomic_and(&s.flags, ~u32(ScopeFlag_ContextDefined))}
 	return s
 }
 
@@ -361,15 +361,15 @@ create_scope_from_package :: proc(
 	s := create_scope(c.info, builtin_pkg.scope)
 	scope_map_reserve(&s.elements, 2 * total_pkg_decl_count)
 	// string_map_init(&s->elements, init_elements_capacity);
-	s.flags |= ScopeFlag_Pkg
+	sync.atomic_or(&s.flags, ScopeFlag_Pkg)
 	s.pkg = pkg
 	pkg.scope = s
 	if pkg.fullpath == c.checker.parser.init_fullpath ||
-	   pkg.kind == Package_Init {s.flags |= ScopeFlag_Init}
-	if pkg.kind == Package_Runtime {s.flags |= ScopeFlag_Global}
+	   pkg.kind == Package_Init {sync.atomic_or(&s.flags, ScopeFlag_Init)}
+	if pkg.kind == Package_Runtime {sync.atomic_or(&s.flags, ScopeFlag_Global)}
 	if (s.flags & (ScopeFlag_Init | ScopeFlag_Global)) !=
-	   0 {s.flags |= ScopeFlag_HasBeenImported}
-	s.flags |= ScopeFlag_ContextDefined
+	   0 {sync.atomic_or(&s.flags, ScopeFlag_HasBeenImported)}
+	sync.atomic_or(&s.flags, ScopeFlag_ContextDefined)
 	return s
 }
 
@@ -453,14 +453,13 @@ check_open_scope :: proc(c: ^CheckerContext, node: ^Ast) {
 	add_scope(c, node, scope)
 	#partial switch node.kind {
 	case Ast_ProcType:
-		scope.flags |= ScopeFlag_Proc
+		sync.atomic_or(&scope.flags, ScopeFlag_Proc)
 	case Ast_StructType,
 	     Ast_EnumType,
 	     Ast_UnionType,
 	     Ast_BitSetType,
 	     Ast_BitFieldType:
-		scope.flags |= ScopeFlag_Type
-	}
+		sync.atomic_or(&scope.flags, ScopeFlag_Type)}
 	if c.decl != nil && c.decl.proc_lit != nil {
 		// NOTE(bill): numbered by position rather than in checking order, as that order varies
 		// (e.g. with which caller instantiates a record first); 0 is the procedure's own scope
@@ -1213,8 +1212,8 @@ add_package_dependency :: proc(
 	e := scope_lookup(p.scope, key, hash)
 	assert(e != nil, string(name))
 	assert(c.decl != nil)
-	e.flags |= EntityFlag_Used
-	if required {e.flags |= EntityFlag_Require}
+	sync.atomic_or(&e.flags, EntityFlag_Used)
+	if required {sync.atomic_or(&e.flags, EntityFlag_Require)}
 	add_dependency(c.info, c.decl, e)
 	poly_dep_capture_entity(c, e)
 }
@@ -1232,7 +1231,7 @@ try_to_add_package_dependency :: proc(
 	e := scope_lookup(p.scope, key, hash)
 	if e == nil {return}
 	assert(c.decl != nil)
-	e.flags |= EntityFlag_Used
+	sync.atomic_or(&e.flags, EntityFlag_Used)
 	add_dependency(c.info, c.decl, e)
 	poly_dep_capture_entity(c, e)
 }
@@ -1277,7 +1276,7 @@ add_declaration_dependency :: proc(c: ^CheckerContext, e: ^Entity) {
 // gb_internal Entity *add_global_entity(Entity *entity, Scope *scope=builtin_pkg->scope)
 add_global_entity :: proc(entity: ^Entity, scope: ^Scope) -> ^Entity {
 	name := entity.token.string
-	defer entity.state = EntityState_Resolved
+	defer sync.atomic_store(&entity.state, EntityState_Resolved)
 	for ch in name {
 		if ch == ' ' {return entity} 	// NOTE(bill): Usually an 'untyped thing'
 	}
@@ -1318,7 +1317,7 @@ create_builtin_package :: proc(name: cstring) -> ^AstPackage {
 	pkg.name = string(name)
 	pkg.kind = Package_Builtin
 	pkg.scope = create_scope(nil, nil)
-	pkg.scope.flags |= ScopeFlag_Pkg | ScopeFlag_Global | ScopeFlag_Builtin
+	sync.atomic_or(&pkg.scope.flags, ScopeFlag_Pkg | ScopeFlag_Global | ScopeFlag_Builtin)
 	pkg.scope.pkg = pkg
 	return pkg
 }
@@ -1359,8 +1358,8 @@ add_global_enum_type :: proc(
 			named_type,
 			exact_value_i64(value),
 		)
-		e.flags |= EntityFlag_Visited
-		e.state = EntityState_Resolved
+		sync.atomic_or(&e.flags, EntityFlag_Visited)
+		sync.atomic_store(&e.state, EntityState_Resolved)
 		fields[i] = e
 
 		ie := scope_insert(scope, e)
@@ -1961,9 +1960,8 @@ init_universal :: proc() {
 				add_global_entity(entity, builtin_pkg.scope)
 			case BuiltinProcPkg_intrinsics:
 				add_global_entity(entity, intrinsics_pkg.scope)
-				assert(
-					scope_lookup_current(intrinsics_pkg.scope, interned, hash) != nil,
-				)
+				found := scope_lookup_current(intrinsics_pkg.scope, interned, hash)
+				assert(found != nil)
 			}
 		}
 	}
@@ -2092,7 +2090,8 @@ init_universal :: proc() {
 		va_list_struct := alloc_type_struct_complete()
 		va_list_struct.Struct.scope = scope
 		va_list_struct.Struct.fields = fields[:]
-		assert(type_size_of(va_list_struct) > 0)
+		va_list_size := type_size_of(va_list_struct)
+		assert(va_list_size > 0)
 
 		t_c_va_list = add_global_type_name(
 			intrinsics_pkg.scope,
@@ -3549,7 +3548,7 @@ force_add_dependency_entity :: proc(c: ^Checker, scope: ^Scope, name: string) {
 		return
 	}
 	fmt.assertf(e != nil, "unable to find %s", name)
-	e.flags |= EntityFlag_Used
+	sync.atomic_or(&e.flags, EntityFlag_Used)
 	add_dependency_to_set(c, e)
 }
 
@@ -3629,7 +3628,7 @@ generate_minimum_dependency_set_internal :: proc(c: ^Checker, start: ^Entity) {
 		add_to_set(c, e)
 	}
 	for mpsc_dequeue(&c.info.required_global_variable_queue, &e) {
-		e.flags |= EntityFlag_Used
+		sync.atomic_or(&e.flags, EntityFlag_Used)
 		add_to_set(c, e)
 	}
 
@@ -3758,7 +3757,7 @@ generate_minimum_dependency_set_internal :: proc(c: ^Checker, start: ^Entity) {
 			entry := ScopeMapIterator_operator_cast(&it)
 			e := entry[0].value
 			if e != nil {
-				e.flags |= EntityFlag_Used
+				sync.atomic_or(&e.flags, EntityFlag_Used)
 				add_to_set(c, e)
 			}
 			ScopeMapIterator_operator_increment(&it)
@@ -3772,7 +3771,7 @@ generate_minimum_dependency_set_internal :: proc(c: ^Checker, start: ^Entity) {
 			}
 		}
 	} else if start != nil {
-		start.flags |= EntityFlag_Used
+		sync.atomic_or(&start.flags, EntityFlag_Used)
 		add_to_set(c, start)
 	}
 }
@@ -4418,29 +4417,39 @@ init_core_type_info :: proc(c: ^Checker) {
 	fmt.assertf(len(variants) == int(Typeid__COUNT), "%d", len(variants))
 	for i in 0 ..< len(variants) {
 		vt := variants[i]
-		fmt.assertf(
-			is_type_pointer(vt),
-			"runtime.Type_Info.variant must be a union of pointers, got %s",
-			type_to_string(vt),
-		)
-		fmt.assertf(
-			are_types_identical(type_deref(vt, false), variant_types[i]),
-			"%s vs %s",
-			type_to_string(type_deref(vt, false)),
-			type_to_string(variant_types[i]),
-		)
+		is_pointer := is_type_pointer(vt)
+		if !is_pointer {
+			got := type_to_string(vt)
+			defer gb_string_free(got)
+			fmt.assertf(
+				is_pointer,
+				"runtime.Type_Info.variant must be a union of pointers, got %s",
+				got,
+			)
+		}
+		variant := type_deref(vt, false)
+		same_type := are_types_identical(variant, variant_types[i])
+		if !same_type {
+			got := type_to_string(variant)
+			expected := type_to_string(variant_types[i])
+			defer gb_string_free(got)
+			defer gb_string_free(expected)
+			fmt.assertf(same_type, "%s vs %s", got, expected)
+		}
 
 		rec := base_type(variant_types[i])
 		assert(rec.kind == Type_Struct)
 		wait_for_struct_fields(rec)
 		assert(len(rec.Struct.fields) >= 1)
 		header := rec.Struct.fields[0]
-		fmt.assertf(
-			(header.flags & EntityFlag_Using) != 0,
-			"%s",
-			type_to_string(variant_types[i]),
-		)
-		assert(are_types_identical(header.type, t_type_info))
+		is_using := (header.flags & EntityFlag_Using) != 0
+		if !is_using {
+			variant_name := type_to_string(variant_types[i])
+			defer gb_string_free(variant_name)
+			fmt.assertf(is_using, "%s", variant_name)
+		}
+		same_header_type := are_types_identical(header.type, t_type_info)
+		assert(same_header_type)
 	}
 }
 
@@ -5939,7 +5948,8 @@ check_builtin_attributes :: proc(
 				add_entity(ctx, builtin_pkg.scope, nil, e)
 				interned := entity_interned_name(e)
 				hash := sync.atomic_load(&e.interned_name_hash)
-				assert(scope_lookup(builtin_pkg.scope, interned, hash) != nil)
+				found := scope_lookup(builtin_pkg.scope, interned, hash)
+				assert(found != nil)
 				if value != nil {
 					error(value, "'builtin' cannot have a field value")
 				}
@@ -6092,7 +6102,7 @@ check_collect_value_decl :: proc(c: ^CheckerContext, decl: ^Ast) {
 				continue
 			}
 			e := alloc_entity_variable(c.scope, name.Ident.token, nil)
-			e.identifier = name
+			sync.atomic_store(&e.identifier, name)
 			e.file = c.file
 			e.Variable.is_global = true
 
@@ -6278,7 +6288,7 @@ check_collect_value_decl :: proc(c: ^CheckerContext, decl: ^Ast) {
 			} else {
 				e = alloc_entity_constant(d.scope, token, nil, empty_exact_value)
 			}
-			e.identifier = name
+			sync.atomic_store(&e.identifier, name)
 
 			if entity_visibility_kind != EntityVisiblity_Public {
 				sync.atomic_or(&e.flags, EntityFlag_NotExported)
@@ -6878,8 +6888,7 @@ check_add_import_decl :: proc(ctx: ^CheckerContext, decl: ^Ast) {
 		add_semantic_attributes(ctx.info, e, &id.attributes)
 		if force_use {add_entity_use(ctx, nil, e)}
 	}
-	scope.flags |= ScopeFlag_HasBeenImported
-}
+	sync.atomic_or(&scope.flags, ScopeFlag_HasBeenImported)}
 
 // gb_internal DECL_ATTRIBUTE_PROC(foreign_import_decl_attribute)
 foreign_import_decl_attribute :: proc(
@@ -7872,8 +7881,7 @@ check_proc_info :: proc(
 		if pi.body != nil {
 			e := pi.decl.entity
 			if e != nil {
-				e.flags |= EntityFlag_ProcBodyChecked
-			}
+				sync.atomic_or(&e.flags, EntityFlag_ProcBodyChecked)}
 		}
 	} else {
 		sync.atomic_store(
@@ -7883,8 +7891,7 @@ check_proc_info :: proc(
 		if pi.body != nil {
 			e := pi.decl.entity
 			if e != nil {
-				e.flags &~= EntityFlag_ProcBodyChecked
-			}
+				sync.atomic_and(&e.flags, ~u64(EntityFlag_ProcBodyChecked))}
 		}
 	}
 	// NOTE(bill): the nested procedures that waited for this body, see `check_proc_info_worker_proc`

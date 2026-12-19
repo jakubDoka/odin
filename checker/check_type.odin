@@ -504,15 +504,14 @@ add_polymorphic_record_entity :: proc(
 		token.flags |= u8(TokenFlag_Synthesized)
 		node := ast_ident(nil, token)
 		e = alloc_entity_type_name(s, token, named_type)
-		e.state = .EntityState_Resolved
+		sync.atomic_store(&e.state, EntityState_Resolved)
 		// NOTE(bill): the generic's file as its token is not that of whichever instantiated it first
 		e.file =
 			original_type.Named.type_name.file if original_type.Named.type_name != nil && original_type.Named.type_name.file != nil else ctx.file
 		e.pkg = pkg
 		if original_type.Named.type_name != nil &&
 		   (original_type.Named.type_name.flags & EntityFlag_NotExported) != 0 {
-			e.flags |= EntityFlag_NotExported
-		}
+			sync.atomic_or(&e.flags, EntityFlag_NotExported)}
 		e.TypeName.original_type_for_parapoly = original_type
 		e.decl_info = ctx.decl
 		add_entity_use(ctx, node, e)
@@ -716,8 +715,7 @@ check_record_polymorphic_params :: proc(
 						}
 						e = alloc_entity_type_name(scope, token, operand.type)
 						e.TypeName.is_type_alias = true
-						e.flags |= EntityFlag_PolyConst
-					} else {
+						sync.atomic_or(&e.flags, EntityFlag_PolyConst)} else {
 						t := operand.type
 						if is_type_proc(
 							type,
@@ -743,8 +741,7 @@ check_record_polymorphic_params :: proc(
 					if is_type_param {
 						e = alloc_entity_type_name(scope, token, type)
 						e.TypeName.is_type_alias = true
-						e.flags |= EntityFlag_PolyConst
-					} else {
+						sync.atomic_or(&e.flags, EntityFlag_PolyConst)} else {
 						e = alloc_entity_const_param(
 							scope,
 							token,
@@ -756,7 +753,7 @@ check_record_polymorphic_params :: proc(
 						e.Constant.param_value = param_value
 					}
 				}
-				e.state = .EntityState_Resolved
+				sync.atomic_store(&e.state, EntityState_Resolved)
 				add_entity(ctx, scope, name, e)
 				append(&entities, e)
 			}
@@ -1501,7 +1498,7 @@ check_enum_type :: proc(
 		sync.atomic_store(&e.interned_name_hash, ident.Ident.hash)
 
 		e.Constant.value = iota
-		e.identifier = ident
+		sync.atomic_store(&e.identifier, ident)
 		sync.atomic_or(&e.flags, EntityFlag_Visited)
 		sync.atomic_store(&e.state, EntityState_Resolved)
 		e.Constant.flags |= entity_flags
@@ -1660,7 +1657,7 @@ check_bit_field_type :: proc(
 			e.Variable.docs = docs
 			e.Variable.comment = comment
 			e.Variable.bit_field_bit_size = bit_size_u8
-			e.flags |= EntityFlag_BitFieldField
+			sync.atomic_or(&e.flags, EntityFlag_BitFieldField)
 			add_entity(ctx, ctx.scope, nil, e)
 			add_semantic_ident(ctx.info, f.name, e, true)
 			append(&fields, e)
@@ -5133,7 +5130,7 @@ check_procedure_type :: proc(
 	}
 	assert(int(cc) > 0)
 	if cc ==
-	   ProcCC_Odin {c.scope.flags |= ScopeFlag_ContextDefined} else {c.scope.flags &~= ScopeFlag_ContextDefined}
+	   ProcCC_Odin {sync.atomic_or(&c.scope.flags, ScopeFlag_ContextDefined)} else {sync.atomic_and(&c.scope.flags, ~u32(ScopeFlag_ContextDefined))}
 	arch := build_context.metrics.arch
 	#partial switch cc {
 	case ProcCC_StdCall, ProcCC_FastCall, ProcCC_VectorCall:
@@ -5799,8 +5796,7 @@ complete_soa_type :: proc(
 	field_count = soa_make_columns(t, scope, int(extra_field_count))
 	for i in 0 ..< field_count {
 		add_entity_local(scope, t.Struct.fields[i])
-		t.Struct.fields[i].flags |= EntityFlag_Used
-	}
+		sync.atomic_or(&t.Struct.fields[i].flags, EntityFlag_Used)}
 	if t.Struct.soa_kind != .StructSoa_Fixed {
 		len_field := alloc_entity_field(
 			scope,
@@ -5811,7 +5807,7 @@ complete_soa_type :: proc(
 		)
 		t.Struct.fields[field_count + 0] = len_field
 		add_entity_local(scope, len_field)
-		len_field.flags |= EntityFlag_Used
+		sync.atomic_or(&len_field.flags, EntityFlag_Used)
 		if t.Struct.soa_kind == .StructSoa_Dynamic {
 			cap_field := alloc_entity_field(
 				scope,
@@ -5822,7 +5818,7 @@ complete_soa_type :: proc(
 			)
 			t.Struct.fields[field_count + 1] = cap_field
 			add_entity_local(scope, cap_field)
-			cap_field.flags |= EntityFlag_Used
+			sync.atomic_or(&cap_field.flags, EntityFlag_Used)
 			init_mem_allocator(checker)
 			allocator_field := alloc_entity_field(
 				scope,
@@ -5833,8 +5829,7 @@ complete_soa_type :: proc(
 			)
 			t.Struct.fields[field_count + 2] = allocator_field
 			add_entity_local(scope, allocator_field)
-			allocator_field.flags |= EntityFlag_Used
-		}
+			sync.atomic_or(&allocator_field.flags, EntityFlag_Used)}
 	}
 	// add_type_info_type(ctx, original_type);
 	wait_signal_set(&t.Struct.fields_wait_signal)
@@ -6431,7 +6426,7 @@ check_type_internal :: proc(
 			e := alloc_entity_type_name(entity_scope, token, t)
 			t.Generic.entity = e
 			e.TypeName.is_type_alias = true
-			e.state = .EntityState_Resolved
+			sync.atomic_store(&e.state, EntityState_Resolved)
 			add_entity(ctx, ps, ident, e)
 			add_entity(ctx, s, ident, e)
 		} else {
@@ -6899,10 +6894,8 @@ check_type_expr :: proc(
 	}
 
 	if is_type_polymorphic(type) {
-		type.flags |= TypeFlag_Polymorphic
-	} else if is_type_polymorphic(type, true) {
-		type.flags |= TypeFlag_PolySpecialized
-	}
+		sync.atomic_or(&type.flags, TypeFlag_Polymorphic)} else if is_type_polymorphic(type, true) {
+		sync.atomic_or(&type.flags, TypeFlag_PolySpecialized)}
 
 	// #if 0
 	// if (!ctx->allow_polymorphic_types && is_type_polymorphic(type)) {

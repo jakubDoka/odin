@@ -105,8 +105,8 @@ type_path_print_illegal_cycle :: proc(tp: ^TypePath, start_index: int) {
 	// NOTE(bill): This will only print if the path count > 1
 	error(e.token, "\t%s", e.token.string)
 	tp.failure = true
-	e.type.failure = true
-	base_type(e.type).failure = true
+	sync.atomic_store(&e.type.failure, true)
+	sync.atomic_store(&base_type(e.type).failure, true)
 }
 
 type_path_push :: proc(tp: ^TypePath, t: ^Type) -> bool {
@@ -222,8 +222,8 @@ alloc_type :: proc(kind: TypeKind) -> ^Type {
 	t := (^Type)(p)
 	sync.atomic_add_explicit(&global_type_kind_counts[int(kind)], 1, .Relaxed)
 	t.kind = kind
-	t.cached_size = -1
-	t.cached_align = -1
+	sync.atomic_store(&t.cached_size, -1)
+	sync.atomic_store(&t.cached_align, -1)
 	return t
 }
 
@@ -3031,7 +3031,7 @@ union_tag_size :: proc(u: ^Type) -> i64 {
 			if max_align < align {max_align = align}
 		}
 	}
-	u.Union.tag_size = i16(min(max_align, build_context.max_align, 8))
+	sync.atomic_store(&u.Union.tag_size, i16(min(max_align, build_context.max_align, 8)))
 	return i64(u.Union.tag_size)
 }
 union_tag_type :: proc(u: ^Type) -> ^Type {
@@ -4579,15 +4579,15 @@ type_size_of_internal :: proc(t: ^Type, path: ^TypePath) -> i64 {
 		size: i64 = 0
 		if is_type_union_maybe_pointer(t) {
 			size = max_
-			t.Union.tag_size = 0
-			t.Union.variant_block_size = size
+			sync.atomic_store(&t.Union.tag_size, 0)
+			sync.atomic_store(&t.Union.variant_block_size, size)
 		} else {
 			// NOTE(bill): Align to tag
 			tag_size := union_tag_size(t)
 			size = align_formula(max_, tag_size)
 			// NOTE(bill): Calculate the padding between the common fields and the tag
-			t.Union.tag_size = i16(tag_size)
-			t.Union.variant_block_size = size
+			sync.atomic_store(&t.Union.tag_size, i16(tag_size))
+			sync.atomic_store(&t.Union.variant_block_size, size)
 			size += tag_size
 		}
 		return align_formula(size, align)

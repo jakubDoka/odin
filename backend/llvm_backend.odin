@@ -6,6 +6,8 @@ import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import jobs "../pool"
+import "core:time"
 
 // Source: Odin/src/llvm_backend.cpp at 709b1cf51.
 
@@ -1852,8 +1854,10 @@ lb_generate_queued_procedures_worker_proc :: proc(data: rawptr) -> int {
 			}
 		}
 		if dev_only_procs && lowered != 0 {
-			fmt.eprintfln("odinc2: lowered %d matching procedures; no object written", lowered)
-			os.exit(0)
+			// The coordinator reports and exits once the workers have drained the queue.
+			m.dev_only_lowered = lowered
+			clear(&m.procedures_to_generate)
+			return 0
 		}
 	}
 	i := 0
@@ -2069,30 +2073,85 @@ lb_generate_procedure :: proc(m: ^lbModule, p: ^lbProcedure) {
 // 3784–4578. B5: single-module Linux amd64 driver and E6 RTTI allocation.
 lb_generate_code :: proc(gen: ^lbGenerator) -> bool {
 	m := &gen.default_module
-	lb_register_module_globals(m)
-	lb_create_global_procedures_and_types(gen, gen.info, false)
-
-	// Add type info data
-	// GB_ASSERT_MSG(info->minimum_dependency_type_info_index_map.count == info->type_info_types.count, "%tu vs %tu", info->minimum_dependency_type_info_index_map.count, info->type_info_types.count);
-	// isize max_type_info_count = info->minimum_dependency_type_info_index_map.count+1;
-	// IMPORTANT NOTE(bill): As LLVM does not have a union type, an array of unions cannot be initialized
-	// at compile time without cheating in some way. This means to emulate an array of unions is to use
-	// a giant packed struct of "corrected" data types.
-	// Type info member buffer
-	// NOTE(bill): Removes need for heap allocation by making it global memory
-	// for each module which defines type info entries
-	// bit_sizes and bit_offsets
-	// `lb_setup_type_info_data` sets its initializer
-	lb_initialize_module_data(m)
-
-	if !checker.build_context.no_entry_point {
-		gen.startup_runtime = lb_create_startup_runtime(m)
-		gen.cleanup_runtime = lb_create_cleanup_runtime(m)
-		lb_create_main_procedure(m, gen.startup_runtime, gen.cleanup_runtime)
+	pool := m.backend_pool
+	begin: time.Tick
+	if pool.profile do begin = time.tick_now()
+	jobs.run(pool.threads, lower_and_optimize, gen)
+	if m.dev_only_lowered != 0 {
+		fmt.eprintfln("odinc2: lowered %d matching procedures; no object written", m.dev_only_lowered)
+		os.exit(0)
 	}
-	lb_generate_procedures(gen, false)
+	if pool.profile {
+		pool.timing.tail_join = time.tick_since(begin) - pool.timing.lowering
+		begin = time.tick_now()
+	}
+	jobs.serial(pool.threads, commit_results, m)
+	if pool.profile do pool.timing.commit = time.tick_since(begin)
 	if .Inline in m.abi_opt_flags do lb_inline_and_optimize(m)
-	lb_add_foreign_library_paths(gen)
-	registry_ok := lb_report_unsupported(m)
-	return registry_ok && !checker.any_errors()
+	report := lbReport{gen = gen}
+	jobs.serial(pool.threads, report_unsupported, &report)
+	return report.ok && !checker.any_errors()
+
+	report_unsupported :: proc(_: int, data: rawptr) {
+		report := (^lbReport)(data)
+		lb_add_foreign_library_paths(report.gen)
+		report.ok = lb_report_unsupported(&report.gen.default_module)
+	}
+
+	lower_and_optimize :: proc(index: int, data: rawptr) {
+		gen := (^lbGenerator)(data)
+		m := &gen.default_module
+		pool := m.backend_pool
+		if index == 0 {
+			begin: time.Tick
+			if pool.profile do begin = time.tick_now()
+			lb_register_module_globals(m)
+			lb_create_global_procedures_and_types(gen, gen.info, false)
+
+			// Add type info data
+			// GB_ASSERT_MSG(info->minimum_dependency_type_info_index_map.count == info->type_info_types.count, "%tu vs %tu", info->minimum_dependency_type_info_index_map.count, info->type_info_types.count);
+			// isize max_type_info_count = info->minimum_dependency_type_info_index_map.count+1;
+			// IMPORTANT NOTE(bill): As LLVM does not have a union type, an array of unions cannot be initialized
+			// at compile time without cheating in some way. This means to emulate an array of unions is to use
+			// a giant packed struct of "corrected" data types.
+			// Type info member buffer
+			// NOTE(bill): Removes need for heap allocation by making it global memory
+			// for each module which defines type info entries
+			// bit_sizes and bit_offsets
+			// `lb_setup_type_info_data` sets its initializer
+			lb_initialize_module_data(m)
+
+			if !checker.build_context.no_entry_point {
+				gen.startup_runtime = lb_create_startup_runtime(m)
+				gen.cleanup_runtime = lb_create_cleanup_runtime(m)
+				lb_create_main_procedure(m, gen.startup_runtime, gen.cleanup_runtime)
+			}
+			lb_generate_procedures(gen, false)
+			if pool.profile do pool.timing.lowering = time.tick_since(begin)
+			lb_backend_close(pool)
+		}
+		if len(pool.workers) == 0 do return
+		worker := &pool.workers[index]
+		context.allocator, context.temp_allocator = lb_backend_worker_allocators(worker)
+		lb_backend_run_queue(worker, pool)
+	}
+
+	commit_results :: proc(_: int, data: rawptr) {
+		m := (^lbModule)(data)
+		if len(m.backend_pool.workers) == 0 do return
+		if .Inline in m.abi_opt_flags do resize(&m.inline_procs, len(m.elf_procs))
+		for block, index in m.body_results {
+			if block == nil do continue
+			for &result, offset in block^ {
+				if !result.present do continue
+				id := u32(index * len(block^) + offset)
+				lb_body_result_commit(&result, m, id)
+			}
+		}
+	}
+}
+
+lbReport :: struct {
+	gen: ^lbGenerator,
+	ok:  bool,
 }

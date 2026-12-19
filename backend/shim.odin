@@ -2124,12 +2124,16 @@ lb_emit_return :: proc(p: ^lbProcedure, value: lbValue = {}) {
 }
 
 lb_finish_procedure :: proc(p: ^lbProcedure, flags: bac.Opt_Flags) {
+	lb_seal_procedure(p, flags)
+	lb_optimize_graph(&p.ir)
+}
+
+lb_seal_procedure :: proc(p: ^lbProcedure, flags: bac.Opt_Flags) {
 	assert(!p.finished)
 	lb_seal_blocks(p)
 	for scope in p.retained do bac.unpin(&p.ir, scope)
 	p.finished = true
 	p.ir.opt_flags = flags &~ {.Inline}
-	lb_optimize_graph(&p.ir)
 }
 
 lb_optimize_graph :: proc(ir: ^bac.Proc) {

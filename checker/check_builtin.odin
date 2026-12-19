@@ -7579,7 +7579,8 @@ check_builtin_procedure :: proc(
 							return false
 						}
 						assert(z.mode == Addressing_Constant)
-						assert(are_types_identical(z.type, elem_type))
+						same_type := are_types_identical(z.type, elem_type)
+						assert(same_type)
 					} else {
 						add_type_and_value(
 							c,
@@ -10187,7 +10188,8 @@ check_builtin_procedure :: proc(
 		// NOTE(jakubtomsu): forces calculation of variant_block_size
 		type_size_of(u)
 		if u.Union.tag_size == 0 {
-			assert(is_type_union_maybe_pointer(u))
+			is_maybe_pointer := is_type_union_maybe_pointer(u)
+			assert(is_maybe_pointer)
 		} else {
 			// NOTE(Jeroen): A tag offset of zero is perfectly fine if all members of the union are empty structs.
 			//               What matters is that the tag size is > 0.

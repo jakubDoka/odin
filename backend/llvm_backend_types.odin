@@ -126,6 +126,9 @@ lbModule :: struct {
 	inline_procs:                          [dynamic]lbInlineProc,
 	abi_opt_flags:                         bac.Opt_Flags,
 	abi_regalloc_mode:                     bac.Regalloc_Mode,
+	backend_pool:                          ^lbBackendPool,
+	body_results:                          [dynamic]^lbBodyResultBlock,
+	dev_only_lowered:                      int,
 	elf_data:                              [dynamic]Elf_Data,
 }
 

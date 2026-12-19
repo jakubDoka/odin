@@ -137,9 +137,13 @@ build_and_run :: proc(
 ) {
 	storage: arna.Allocator
 	output: [6]arna.Allocator
-	assert(arna.init(&storage, 4 * 1024 * 1024) == nil)
+	storage_err := arna.init(&storage, 4 * 1024 * 1024)
+	assert(storage_err == nil)
 	defer arna.destroy(&storage)
-	for &arena in output do assert(arna.init(&arena, 1024 * 1024) == nil)
+	for &arena in output {
+		err := arna.init(&arena, 1024 * 1024)
+		assert(err == nil)
+	}
 	defer {for &arena in output do arna.destroy(&arena)}
 
 	buf := bac.Codegen_Emit_Buf {
@@ -173,7 +177,10 @@ build_and_run :: proc(
 	size := uint(data + len(code.constants))
 	bytes := mmap(nil, size, 3, 0x22, -1, 0)
 	assert(uintptr(bytes) != max(uintptr))
-	defer assert(munmap(bytes, size) == 0)
+	defer {
+		unmapped := munmap(bytes, size)
+		assert(unmapped == 0)
+	}
 	memory := ([^]u8)(bytes)[:size]
 	copy(memory, variant.code)
 	copy(memory[start:data], code.code)
@@ -203,7 +210,8 @@ build_and_run :: proc(
 		name,
 	)
 
-	assert(mprotect(bytes, size, 5) == 0)
+	protected := mprotect(bytes, size, 5)
+	assert(protected == 0)
 	native := transmute(proc "c" (_: i64) -> i64)&memory[start]
 	if name == "infinite" {
 		fmt.printf("%s: entering native infinite loop\n", level.name)
@@ -228,7 +236,8 @@ build_and_run :: proc(
 		buf: bac.Codegen_Emit_Buf,
 	) -> bac.Codegen_Output {
 		graph: arna.Allocator
-		assert(arna.init(&graph, 64 * 1024 * 1024) == nil)
+		graph_err := arna.init(&graph, 64 * 1024 * 1024)
+		assert(graph_err == nil)
 		// bac.compact moves graph.ptr; release the original reservation.
 		reserved := graph
 		defer arna.destroy(&reserved)
@@ -302,7 +311,8 @@ build_switch :: proc(p: ^P, x: V) {
 	jump(p, default_block)
 	start(p, two)
 	ret(p, op(p, .Add, load(p, sum), c(p, 30)))
-	assert(jump(p, default_block) == nil)
+	jumped := jump(p, default_block)
+	assert(jumped == nil)
 	start(p, default_block)
 	store(p, sum, op(p, .Add, load(p, sum), c(p, 20)))
 	jump(p, two)

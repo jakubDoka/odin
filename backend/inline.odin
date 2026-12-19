@@ -9,6 +9,10 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:slice"
+import jobs "../pool"
+import "core:container/priority_queue"
+import "core:sync"
+import "core:time"
 
 lbInlineProc :: struct {
 	stencil:    bac.Stencil,
@@ -19,16 +23,7 @@ lbInlineProc :: struct {
 	call_hints: map[u32]checker.ProcInlining,
 }
 
-lb_save_inline_proc :: proc(p: ^lbProcedure) {
-	m := p.module
-	id := p.value.id
-	assert(m.elf_procs[id].binding != .Undefined)
-	resize(&m.inline_procs, len(m.elf_procs))
-	saved := &m.inline_procs[id]
-	assert(len(saved.stencil.mem) == 0)
-
-	saved.stencil = lb_compact_stencil(&p.ir, m.allocator)
-	saved.params = slice.clone(p.params, m.allocator)
+lb_inline_proc_metadata :: proc(p: ^lbProcedure) -> (saved: lbInlineProc) {
 	saved.ccid = p.abi_function_type.ccid
 	saved.call_hints = p.abi_body.inline_hints
 	saved.candidate =
@@ -41,6 +36,7 @@ lb_save_inline_proc :: proc(p: ^lbProcedure) {
 			saved.inlining = decl.proc_lit.ProcLit.inlining
 		}
 	}
+	return
 }
 
 lb_compact_stencil :: proc(ir: ^bac.Proc, allocator: mem.Allocator) -> bac.Stencil {
@@ -58,12 +54,14 @@ lb_mount_writable_stencil :: proc(body: ^lbAbiBodyStorage, stencil: bac.Stencil)
 
 lb_inline_and_optimize :: proc(m: ^lbModule) {
 	context.allocator, _ = arna.scrath(m.allocator)
-	count := len(m.elf_procs)
-	resize(&m.inline_procs, count)
+	pool := m.backend_pool
+	begin: time.Tick
+	if pool.profile do begin = time.tick_now()
 
 	Component :: struct {
 		members: []u32,
 		pending: int,
+		left:    int,
 	}
 	Visit :: struct {
 		index, lowlink: int,
@@ -78,157 +76,289 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 		stack:       [dynamic]u32,
 		next_index:  int,
 	}
-	graph := Call_Graph{
-		calls      = make([][]bac.Sym_Ref, count),
-		callers    = make([][dynamic]u32, count),
-		visits     = make([]Visit, count),
-		components = make([dynamic]Component, 0, count, context.allocator),
-		stack      = make([dynamic]u32, 0, count, context.allocator),
+	Inline_Stats :: struct {
+		count, bytes_delta, peak_delta: int,
+		emit_elapsed, emit_longest:     time.Duration,
+		emit_longest_id:                int,
 	}
-
-	stencil_count, stencil_bytes: int
-	for saved, id in m.inline_procs {
-		if len(saved.stencil.mem) == 0 do continue
-		stencil_count += 1
-		stencil_bytes += len(saved.stencil.mem)
-
-		slot: arna.Allocator
-		ir := bac.Proc{node_spec = &ssa.SPEC, mem = &slot}
-		bac.mount_stencil(&ir, saved.stencil)
-		sym, sym_count := bac.get_sym_count(&ir)
-		// Inlining mutates the symbol outputs, so save the original call sites.
-		calls := make([]bac.Sym_Ref, sym_count)
-		for i := sym_count; ref in bac.sym_iter_next(&ir, sym, &i) {
-			assert(ref.type == .Func && int(ref.id) < count)
-			calls[i] = ref
-			graph.callers[ref.id].allocator = context.allocator
-			append(&graph.callers[ref.id], u32(id))
-		}
-		slice.sort_by(calls, proc(a, b: bac.Sym_Ref) -> bool {
-			if a.id != b.id do return a.id < b.id
-			return a.node < b.node
-		})
-		graph.calls[id] = calls
+	Inline_Work :: struct {
+		m:                            ^lbModule,
+		graph:                        Call_Graph,
+		queue:                        lbReadyQueue,
+		remaining:                    []int,
+		stats:                        []Inline_Stats,
+		parallel:                     bool,
+		count:                        int,
+		stencil_count, stencil_bytes: int,
+		largest_weight:               int,
+		stage_begin:                  time.Tick,
 	}
-
-	for visit, id in graph.visits {
-		if visit.index == 0 do strong_connect(&graph, u32(id))
+	work := Inline_Work{
+		m        = m,
+		stats    = make([]Inline_Stats, pool.threads),
+		parallel = len(pool.workers) != 0,
 	}
-
-	order := make([dynamic]int, 0, len(graph.components), context.allocator)
-	for &component, id in graph.components {
-		for member in component.members {
-			for caller in graph.callers[member] {
-				caller_component := graph.visits[caller].component
-				if caller_component != id do graph.components[caller_component].pending += 1
+	jobs.serial(pool.threads, build_graph, &work)
+	if pool.profile {
+		pool.timing.call_graph = time.tick_since(begin)
+		begin = time.tick_now()
+	}
+	work.stage_begin = begin
+	jobs.run(pool.threads, run_stage, &work)
+	assert(work.queue.finished == work.count)
+	if pool.profile {
+		pool.timing.inline = time.tick_since(begin)
+		begin = time.tick_now()
+	}
+	if !work.parallel do lb_emit_inline_procs(m)
+	if pool.profile {
+		pool.timing.emission = time.tick_since(begin)
+		for stats in work.stats {
+			pool.timing.emission_worker_time += stats.emit_elapsed
+			if stats.emit_longest > pool.timing.emission_longest {
+				pool.timing.emission_longest = stats.emit_longest
+				pool.timing.emission_longest_name = m.elf_procs[stats.emit_longest_id].name
 			}
 		}
 	}
-	for component, id in graph.components {
-		if component.pending == 0 do append(&order, id)
-	}
-	for i := 0; i < len(order); i += 1 {
-		id := order[i]
-		for member in graph.components[id].members {
-			for caller in graph.callers[member] {
-				caller_component := graph.visits[caller].component
-				if caller_component == id do continue
-				pending := &graph.components[caller_component].pending
-				pending^ -= 1
-				if pending^ == 0 do append(&order, caller_component)
-			}
-		}
-	}
-	assert(len(order) == len(graph.components))
 
-	remaining := make([]int, count)
-	for callers, id in graph.callers do remaining[id] = len(callers)
+	stencil_bytes := work.stencil_bytes
 	peak_stencil_bytes := stencil_bytes
 	inline_count := 0
-	for component in order {
-		for id in graph.components[component].members {
-			if len(graph.calls[id]) == 0 do continue
-			caller := &m.inline_procs[id]
-			caller_weight := lb_inline_weight_category(caller.stencil.weight)
-			body: lbAbiBodyStorage
-			lb_abi_init_body_storage(&body)
-			defer lb_abi_destroy_body_storage(&body)
-			ir := lb_mount_writable_stencil(&body, caller.stencil)
-
-			changed := false
-			for ref in graph.calls[id] {
-				callee := &m.inline_procs[ref.id]
-				if !callee.candidate || graph.visits[ref.id].component == component do continue
-				hint := caller.call_hints[ref.id]
-				if hint == checker.ProcInlining_no_inline ||
-				   callee.inlining == checker.ProcInlining_no_inline {
-					continue
-				}
-
-				forced := hint == checker.ProcInlining_inline ||
-				          callee.inlining == checker.ProcInlining_inline
-				if !forced {
-					if callee.stencil.weight > 1000 do continue
-					callee_weight := lb_inline_weight_category(callee.stencil.weight * remaining[ref.id])
-					if !lb_inline_weight_can_merge(caller_weight, callee_weight) &&
-					   remaining[ref.id] > 1 {
-						continue
-					}
-				}
-
-				node := bac.get_node(&ir, ref.node)
-				if node.rtype == bac.DEAD_NODE_KIND do continue
-				// An earlier callee in this caller can end in a trap, which leaves the
-				// calls after it without control until the caller is optimized.
-				if bac.get_inputs(&ir, ref.node)[0] == 0 do continue
-				assert(node.itype == .Call && len(callee.stencil.mem) != 0)
-				ssa.inline_call(&ir, ref.node, callee.stencil)
-				assert(remaining[ref.id] > 0)
-				remaining[ref.id] -= 1
-				inline_count += 1
-				changed = true
-			}
-			if changed {
-				lb_optimize_graph(&ir)
-				stencil_bytes -= len(caller.stencil.mem)
-				delete(caller.stencil.mem, m.allocator)
-				caller.stencil = lb_compact_stencil(&ir, m.allocator)
-				stencil_bytes += len(caller.stencil.mem)
-				peak_stencil_bytes = max(peak_stencil_bytes, stencil_bytes)
-			}
-		}
+	for stats in work.stats {
+		inline_count += stats.count
+		stencil_bytes += stats.bytes_delta
+		peak_stencil_bytes += stats.peak_delta
 	}
-
-	for saved, id in m.inline_procs {
-		if len(saved.stencil.mem) == 0 do continue
-		body: lbAbiBodyStorage
-		lb_abi_init_body_storage(&body)
-		defer lb_abi_destroy_body_storage(&body)
-		ft := lbFunctionType{ccid = saved.ccid}
-		p := lbProcedure{
-			ir        = lb_mount_writable_stencil(&body, saved.stencil),
-			allocator = arna.allocator(&body.meta),
-			params    = saved.params,
-			finished  = true,
-			metadata  = {
-				module            = m,
-				name              = m.elf_procs[id].name,
-				value             = {.Proc, u32(id), nil},
-				abi_function_type = &ft,
-			},
-		}
-		lb_abi_emit_body(&p)
-	}
-
+	peak_stencil_bytes = max(peak_stencil_bytes, stencil_bytes)
 	if dev_inline {
 		if _, enabled := os.lookup_env("ODINC2_INLINE_STATS", context.allocator); enabled {
 			fmt.eprintf(
-				"odinc2 inline: call sites inlined: %d; procedures with stencils: %d; procedures dropped: 0; peak stencil bytes: %d\n",
+				"odinc2 inline: call sites inlined: %d; procedures with stencils: %d; procedures dropped: 0; peak stencil bytes: %d%s\n",
 				inline_count,
-				stencil_count,
+				work.stencil_count,
 				peak_stencil_bytes,
+				" (approximate)" if work.parallel else "",
 			)
 		}
+	}
+
+	build_graph :: proc(_: int, data: rawptr) {
+		work := (^Inline_Work)(data)
+		m := work.m
+		count := len(m.elf_procs)
+		work.count = count
+		resize(&m.inline_procs, count)
+		graph := &work.graph
+		graph^ = {
+			calls      = make([][]bac.Sym_Ref, count),
+			callers    = make([][dynamic]u32, count),
+			visits     = make([]Visit, count),
+			components = make([dynamic]Component, 0, count, context.allocator),
+			stack      = make([dynamic]u32, 0, count, context.allocator),
+		}
+
+		for saved, id in m.inline_procs {
+			if len(saved.stencil.mem) == 0 do continue
+			work.stencil_count += 1
+			work.stencil_bytes += len(saved.stencil.mem)
+
+			slot: arna.Allocator
+			ir := bac.Proc{node_spec = &ssa.SPEC, mem = &slot}
+			bac.mount_stencil(&ir, saved.stencil)
+			sym, sym_count := bac.get_sym_count(&ir)
+			// Inlining mutates the symbol outputs, so save the original call sites.
+			calls := make([]bac.Sym_Ref, sym_count)
+			for i := sym_count; ref in bac.sym_iter_next(&ir, sym, &i) {
+				assert(ref.type == .Func && int(ref.id) < count)
+				calls[i] = ref
+				graph.callers[ref.id].allocator = context.allocator
+				append(&graph.callers[ref.id], u32(id))
+			}
+			slice.sort_by(calls, proc(a, b: bac.Sym_Ref) -> bool {
+				if a.id != b.id do return a.id < b.id
+				return a.node < b.node
+			})
+			graph.calls[id] = calls
+		}
+
+		for visit, id in graph.visits {
+			if visit.index == 0 do strong_connect(graph, u32(id))
+		}
+
+		// Members of one component never inline each other, so each is a separate item.
+		work.queue.ids = make([]int, count)
+		work.remaining = make([]int, count)
+		for &component, id in graph.components {
+			for member in component.members {
+				for caller in graph.callers[member] {
+					caller_component := graph.visits[caller].component
+					if caller_component != id do graph.components[caller_component].pending += 1
+				}
+			}
+		}
+		for &component in graph.components {
+			component.left = len(component.members)
+			if component.pending == 0 {
+				for member in component.members do lb_ready_push(&work.queue, int(member))
+			}
+		}
+		for callers, id in graph.callers do work.remaining[id] = len(callers)
+		if work.parallel {
+			work.queue.emit_left = work.stencil_count
+			priority_queue.init(
+				&work.queue.emit,
+				proc(a, b: lbEmitTask) -> bool {
+					if a.weight != b.weight do return a.weight > b.weight
+					return a.id < b.id
+				},
+				priority_queue.default_swap_proc(lbEmitTask),
+				work.stencil_count,
+			)
+		}
+	}
+
+	run_stage :: proc(index: int, data: rawptr) {
+		work := (^Inline_Work)(data)
+		pool := work.m.backend_pool
+		if !work.parallel {
+			work.stats[index] = run_components(work, work.m.allocator, &pool.emission)
+			return
+		}
+		worker := &pool.workers[index]
+		context.allocator, context.temp_allocator = lb_backend_worker_allocators(worker)
+		work.stats[index] = run_components(work, context.allocator, &worker.emission)
+	}
+
+	run_components :: proc(
+		work: ^Inline_Work,
+		allocator: mem.Allocator,
+		emission: ^lbAbiEmitStorage,
+	) -> (
+		stats: Inline_Stats,
+	) {
+		graph := &work.graph
+		queue := &work.queue
+		pool := work.m.backend_pool
+		body := lb_backend_take_body(pool)
+		defer lb_backend_release_body(pool, body)
+		for {
+			item, kind := lb_ready_pop(queue, work.parallel)
+			if kind == .Done do break
+			if kind == .Emit {
+				begin := time.tick_now()
+				emit_inline_proc(work.m, item, body, emission)
+				lb_abi_reset_body_storage(body)
+				elapsed := time.tick_since(begin)
+				stats.emit_elapsed += elapsed
+				if elapsed > stats.emit_longest {
+					stats.emit_longest = elapsed
+					stats.emit_longest_id = item
+				}
+				continue
+			}
+
+			id := u32(item)
+			component := graph.visits[id].component
+			if len(graph.calls[id]) != 0 {
+				caller := &work.m.inline_procs[id]
+				caller_weight := lb_inline_weight_category(caller.stencil.weight)
+				ir := lb_mount_writable_stencil(body, caller.stencil)
+				defer lb_abi_reset_body_storage(body)
+
+				changed := false
+				for ref in graph.calls[id] {
+					callee := &work.m.inline_procs[ref.id]
+					if !callee.candidate || graph.visits[ref.id].component == component do continue
+					hint := caller.call_hints[ref.id]
+					if hint == checker.ProcInlining_no_inline ||
+					   callee.inlining == checker.ProcInlining_no_inline {
+						continue
+					}
+
+					forced := hint == checker.ProcInlining_inline ||
+					          callee.inlining == checker.ProcInlining_inline
+					calls_left := &work.remaining[ref.id]
+					if !forced {
+						if callee.stencil.weight > 1000 do continue
+						count: int
+						if work.parallel do count = sync.atomic_load_explicit(calls_left, .Relaxed)
+						else do count = calls_left^
+						callee_weight := lb_inline_weight_category(callee.stencil.weight * count)
+						if !lb_inline_weight_can_merge(caller_weight, callee_weight) && count > 1 {
+							continue
+						}
+					}
+
+					node := bac.get_node(&ir, ref.node)
+					if node.rtype == bac.DEAD_NODE_KIND do continue
+					// An earlier callee can leave subsequent calls without control.
+					if bac.get_inputs(&ir, ref.node)[0] == 0 do continue
+					assert(node.itype == .Call && len(callee.stencil.mem) != 0)
+					ssa.inline_call(&ir, ref.node, callee.stencil)
+					if work.parallel {
+						old_count := sync.atomic_sub_explicit(calls_left, 1, .Relaxed)
+						assert(old_count > 0)
+					} else {
+						assert(calls_left^ > 0)
+						calls_left^ -= 1
+					}
+					stats.count += 1
+					changed = true
+				}
+				if changed {
+					lb_optimize_graph(&ir)
+					stats.bytes_delta -= len(caller.stencil.mem)
+					// Individual stencils cannot be freed from their owning arenas.
+					caller.stencil = lb_compact_stencil(&ir, allocator)
+					stats.bytes_delta += len(caller.stencil.mem)
+					stats.peak_delta = max(stats.peak_delta, stats.bytes_delta)
+				}
+			}
+
+			// Publish stencils before releasing their dependent components.
+			if work.parallel do sync.mutex_lock(&queue.mutex)
+			old_tail := queue.tail
+			left := &graph.components[component].left
+			left^ -= 1
+			if left^ == 0 {
+				for member in graph.components[component].members {
+					for caller in graph.callers[member] {
+						caller_component := graph.visits[caller].component
+						if caller_component == component do continue
+						pending := &graph.components[caller_component].pending
+						pending^ -= 1
+						if pending^ != 0 do continue
+						for ready in graph.components[caller_component].members {
+							lb_ready_push(queue, int(ready))
+						}
+					}
+				}
+			}
+			queue.finished += 1
+			if work.parallel {
+				// Callers only read this stencil from now on, so it can be emitted
+				// while the rest of the call graph is still being inlined.
+				saved := &work.m.inline_procs[id]
+				pushed := len(saved.stencil.mem) != 0
+				if pushed {
+					priority_queue.push(&queue.emit, lbEmitTask{int(id), saved.stencil.weight})
+					if pool.profile && saved.stencil.weight > work.largest_weight {
+						work.largest_weight = saved.stencil.weight
+						pool.timing.largest_ready = time.tick_since(work.stage_begin)
+						pool.timing.largest_name = work.m.elf_procs[id].name
+					}
+				}
+				if queue.finished == len(queue.ids) && pool.profile {
+					pool.timing.scc_done = time.tick_since(work.stage_begin)
+				}
+				if pushed || queue.tail != old_tail || queue.finished == len(queue.ids) {
+					sync.cond_broadcast(&queue.ready)
+				}
+				sync.mutex_unlock(&queue.mutex)
+			}
+		}
+		return
 	}
 
 	strong_connect :: proc(graph: ^Call_Graph, id: u32) {
@@ -259,6 +389,36 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 			resize(&graph.stack, stack_mark)
 		}
 	}
+}
+
+lb_emit_inline_procs :: proc(m: ^lbModule) {
+	pool := m.backend_pool
+	assert(len(pool.workers) == 0)
+	body := lb_backend_take_body(pool)
+	defer lb_backend_release_body(pool, body)
+	for &saved, id in m.inline_procs {
+		if len(saved.stencil.mem) == 0 do continue
+		emit_inline_proc(m, id, body, &pool.emission)
+		lb_abi_reset_body_storage(body)
+	}
+}
+
+emit_inline_proc :: proc(
+	m: ^lbModule,
+	id: int,
+	body: ^lbAbiBodyStorage,
+	emission: ^lbAbiEmitStorage,
+) {
+	saved := &m.inline_procs[id]
+	ft := lbFunctionType{ccid = saved.ccid}
+	p := lbProcedure{
+		ir        = lb_mount_writable_stencil(body, saved.stencil),
+		allocator = arna.allocator(&body.meta),
+		params    = saved.params,
+		finished  = true,
+		metadata  = {abi_function_type = &ft},
+	}
+	m.elf_procs[id].out = lb_abi_emit_body(&p, m.abi_regalloc_mode, emission)
 }
 
 lbInlineWeightCategory :: enum {

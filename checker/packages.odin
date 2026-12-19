@@ -2215,8 +2215,8 @@ parser_add_file_to_process :: proc(
 	fi: FileInfo,
 	pos: TokenPos,
 ) {
-	f := ImportedFile{pkg, fi, pos, p.file_to_process_count}
-	p.file_to_process_count += 1
+	// parser.cpp:6656-6664
+	f := ImportedFile{pkg, fi, pos, sync.atomic_add(&p.file_to_process_count, 1)}
 	f.pos.file_id = i32(f.index + 1)
 	f.fi.name = strings.clone(fi.name, permanent_allocator())
 	f.fi.fullpath = strings.clone(fi.fullpath, permanent_allocator())
@@ -2272,8 +2272,8 @@ parser_add_foreign_file_to_process :: proc(
 	pos: TokenPos,
 ) {
 	// TODO(bill): Use a better allocator
-	f := ImportedFile{pkg, fi, pos, p.file_to_process_count}
-	p.file_to_process_count += 1
+	// parser.cpp:6695-6704
+	f := ImportedFile{pkg, fi, pos, sync.atomic_add(&p.file_to_process_count, 1)}
 	f.pos.file_id = i32(f.index + 1)
 	f.fi.name = strings.clone(fi.name, permanent_allocator())
 	f.fi.fullpath = strings.clone(fi.fullpath, permanent_allocator())
@@ -3574,7 +3574,7 @@ parse_file :: proc(p: ^Parser, f: ^AstFile) -> bool {
 		defer end_error_block()
 		t := first_invalid_token.? or_else tok
 		syntax_error(
-			package_source_pos(f, t.pos),
+			Token{string = t.text, pos = package_source_pos(f, t.pos)},
 			"Expected a package declaration at the beginning of the file",
 		)
 		// IMPORTANT NOTE(bill): this is technically a race condition with the suggestion, but it's ony a suggession

@@ -1,5 +1,6 @@
 package checker
 
+import jobs "../pool"
 import "core:math/big"
 import "core:mem"
 import "core:strings"
@@ -22,31 +23,42 @@ Wait_Signal :: struct {
 	futex: Futex,
 }
 
+// queue.cpp:1-17
+MPSCNode :: struct($T: typeid) {
+	next:  ^MPSCNode(T),
+	value: T,
+}
+
+// Multiple Producer Single Consumer Lockless Queue
+// URL: https://www.1024cores.net
 MPSCQueue :: struct($T: typeid) {
-	items:      [dynamic]T,
-	read_index: int,
+	sentinel: MPSCNode(T),
+	head:     ^MPSCNode(T),
+	tail:     ^MPSCNode(T),
+	count:    int,
 }
 
+// queue.cpp:85-105
+MPMC_CACHE_LINE_SIZE :: 64
+MPMCQueueAtomicIdx :: i32
+MPMC_PAD0_OFFSET :: size_of(rawptr) * 2 + size_of(Allocator) + size_of(BlockingMutex) + size_of(i32) * 2
+// Multiple Producer Multiple Consumer Queue
 MPMCQueue :: struct($T: typeid) {
-	items:      [dynamic]T,
-	read_index: int,
+	nodes:    []T,
+	indices:  []MPMCQueueAtomicIdx,
+	mutex:    BlockingMutex,
+	count:    MPMCQueueAtomicIdx,
+	mask:     i32, // capacity-1, because capacity must be a power of 2
+	pad0:     [(2 * MPMC_CACHE_LINE_SIZE - MPMC_PAD0_OFFSET) % MPMC_CACHE_LINE_SIZE]byte,
+	head_idx: MPMCQueueAtomicIdx,
+	pad1:     [MPMC_CACHE_LINE_SIZE - size_of(i32)]byte,
+	tail_idx: MPMCQueueAtomicIdx,
 }
 
-WorkerTaskProc :: proc(data: rawptr) -> int
-
-WorkerTask :: struct {
-	do_work: WorkerTaskProc,
-	data:    rawptr,
-	group:   ^TaskGroup, // or none
-}
-
-TaskGroup :: struct {
-	tasks_left: Futex,
-}
-
-ThreadPool :: struct {
-	tasks: MPMCQueue(WorkerTask),
-}
+WorkerTaskProc :: jobs.WorkerTaskProc
+WorkerTask :: jobs.WorkerTask
+TaskGroup :: jobs.TaskGroup
+ThreadPool :: jobs.ThreadPool
 
 ThreadPoolChunk :: struct($T: typeid) {
 	items: [^]T,

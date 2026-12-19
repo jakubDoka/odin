@@ -7,6 +7,7 @@ import "../vendored/odin-son/bac/ssa"
 import "../vendored/odin-son/utils/arna"
 import "core:mem"
 import "core:slice"
+import "core:time"
 
 LB_AMD64_SWIFTSELF_CC :: len(amd64.CC_TABLE)
 
@@ -804,17 +805,24 @@ lb_abi_create_return_phis :: proc(p: ^lbProcedure) {
 }
 
 lbAbiBodyStorage :: struct {
+	next_free:    ^lbAbiBodyStorage,
 	saved:        lbProcedure,
 	graph:        arna.Allocator,
 	meta:         arna.Allocator,
 	temps:        arna.Temps,
 	inline_hints: map[u32]checker.ProcInlining,
+	task:         lbBodyTask,
 }
 
 lb_abi_init_body_storage :: proc(body: ^lbAbiBodyStorage) {
-	assert(arna.init(&body.graph, 64 * 1024 * 1024) == nil)
-	assert(arna.init(&body.meta, 64 * 1024 * 1024) == nil)
-	for &temp in body.temps do assert(arna.init(&temp, 1 << 30) == nil)
+	graph_err := arna.init(&body.graph, 64 * 1024 * 1024)
+	assert(graph_err == nil)
+	meta_err := arna.init(&body.meta, 64 * 1024 * 1024)
+	assert(meta_err == nil)
+	for &temp in body.temps {
+		err := arna.init(&temp, 1 << 30)
+		assert(err == nil)
+	}
 }
 
 lb_abi_destroy_body_storage :: proc(body: ^lbAbiBodyStorage) {
@@ -823,12 +831,26 @@ lb_abi_destroy_body_storage :: proc(body: ^lbAbiBodyStorage) {
 	for &temp in body.temps do arna.destroy(&temp)
 }
 
+lb_abi_reset_body_storage :: proc(body: ^lbAbiBodyStorage) {
+	reset(&body.graph, 8 << 20)
+	reset(&body.meta, 4 << 20)
+	for &temp in body.temps do reset(&temp, 16 << 20)
+
+	reset :: proc(arena: ^arna.Allocator, keep: uint) {
+		arna.reset(arena, false)
+		if arena.commited > keep {
+			// A rare large procedure should not keep its whole working set warm.
+			arna.decommit(arena.ptr[keep:], arena.commited - keep)
+			arena.commited = keep
+		}
+	}
+}
+
 lb_abi_open_body :: proc(p: ^lbProcedure) {
 	assert(p.abi_body == nil && !p.is_foreign && !p.is_done)
 	m := p.module
-	body := new(lbAbiBodyStorage, m.allocator)
+	body := lb_backend_take_body(m.backend_pool)
 	body.saved = p^
-	lb_abi_init_body_storage(body)
 	p.abi_body = body
 	p.allocator = arna.allocator(&body.meta)
 	p.abi_parent = m.curr_procedure
@@ -846,36 +868,166 @@ lb_abi_close_body :: proc(p: ^lbProcedure) {
 	m := p.module
 	body := p.abi_body
 	assert(body != nil && m.curr_procedure == p)
-	lb_finish_procedure(p, m.abi_opt_flags)
-	if .Inline in m.abi_opt_flags {
-		lb_save_inline_proc(p)
-	} else {
-		lb_abi_emit_body(p)
+	lb_seal_procedure(p, m.abi_opt_flags)
+	pool := m.backend_pool
+	id := p.value.id
+	parallel := len(pool.workers) != 0
+	body.task = {
+		ir = p.ir,
+		params = p.params,
+		name = p.name,
+		ccid = p.abi_function_type.ccid,
+		mode = m.abi_regalloc_mode,
+		save_stencil = .Inline in m.abi_opt_flags,
+	}
+	local_result: lbBodyResult
+	result := &local_result
+	if parallel {
+		block_size := len(lbBodyResultBlock{})
+		block := int(id) / block_size
+		if block >= len(m.body_results) do resize(&m.body_results, block + 1)
+		if m.body_results[block] == nil do m.body_results[block] = new(lbBodyResultBlock, m.allocator)
+		body.task.result = &m.body_results[block][int(id) % block_size]
+		result = body.task.result
+		assert(!result.present)
+		result.present = true
+	}
+	if body.task.save_stencil {
+		assert(m.elf_procs[id].binding != .Undefined)
+		result.saved = lb_inline_proc_metadata(p)
+	}
+
+	if !parallel {
+		begin: time.Tick
+		if pool.profile do begin = time.tick_now()
+		lb_body_task_run(body, result, m.allocator, &pool.emission)
+		if body.task.save_stencil do resize(&m.inline_procs, len(m.elf_procs))
+		lb_body_result_commit(result, m, id)
+		if pool.profile do pool.timing.serial_tail += time.tick_since(begin)
 	}
 
 	m.curr_procedure = p.abi_parent
 	body.saved.children = p.children
 	body.saved.is_done = true
 	p^ = body.saved
-	lb_abi_destroy_body_storage(body)
-	free(body, m.allocator)
+	if !parallel {
+		lb_backend_release_body(pool, body)
+	} else {
+		lb_backend_submit(pool, body, m.allocator)
+	}
 }
 
-lb_abi_emit_body :: proc(p: ^lbProcedure) {
-	m := p.module
+lbBodyTask :: struct {
+	ir:           bac.Proc,
+	params:       []bac.Param_Spec,
+	name:         string,
+	ccid:         u32,
+	mode:         bac.Regalloc_Mode,
+	save_stencil: bool,
+	result:       ^lbBodyResult,
+}
+
+lbBodyResult :: struct {
+	present: bool,
+	saved:   lbInlineProc,
+	out:     bac.Codegen_Output,
+}
+
+lbBodyResultBlock :: [256]lbBodyResult
+
+lb_body_task_run :: proc(
+	body: ^lbAbiBodyStorage,
+	result: ^lbBodyResult,
+	allocator: mem.Allocator,
+	emit_storage: ^lbAbiEmitStorage,
+) {
+	task := &body.task
+	lb_optimize_graph(&task.ir)
+	if task.save_stencil {
+		result.saved.stencil = lb_compact_stencil(&task.ir, allocator)
+		result.saved.params = slice.clone(task.params, allocator)
+	} else {
+		ft := lbFunctionType{ccid = task.ccid}
+		p := lbProcedure{
+			ir = task.ir,
+			allocator = arna.allocator(&body.meta),
+			params = task.params,
+			finished = true,
+			metadata = {name = task.name, abi_function_type = &ft},
+		}
+		result.out = lb_abi_emit_body(&p, task.mode, emit_storage)
+	}
+}
+
+lb_body_result_commit :: proc(result: ^lbBodyResult, m: ^lbModule, id: u32) {
+	if .Inline in m.abi_opt_flags {
+		assert(len(m.inline_procs[id].stencil.mem) == 0)
+		m.inline_procs[id] = result.saved
+	} else {
+		m.elf_procs[id].out = result.out
+	}
+}
+
+lbAbiEmitStorage :: struct {
+	current: ^lbAbiEmitBlock,
+}
+
+lbAbiEmitBlock :: struct {
+	prev:   ^lbAbiEmitBlock,
+	arenas: [6]arna.Allocator,
+}
+
+lb_abi_destroy_emit_storage :: proc(storage: ^lbAbiEmitStorage) {
+	for block := storage.current; block != nil; block = storage.current {
+		storage.current = block.prev
+		for &arena in block.arenas do arna.destroy(&arena)
+		free(block, checker.heap_allocator())
+	}
+}
+
+lb_abi_emit_body :: proc(
+	p: ^lbProcedure,
+	mode: bac.Regalloc_Mode,
+	storage: ^lbAbiEmitStorage,
+) -> bac.Codegen_Output {
+	block := storage.current
+	need_block := block == nil
+	if !need_block {
+		for &arena in block.arenas do need_block |= arena.reserved - arena.pos < 16 << 20
+	}
+	if need_block {
+		block = new(lbAbiEmitBlock, checker.heap_allocator())
+		block.prev = storage.current
+		storage.current = block
+		for &arena in block.arenas {
+			err := arna.init(&arena, 1 << 30)
+			assert(err == nil)
+		}
+	}
+	// bac's constant padding is relative to the view's origin, and its typed
+	// output slices have to begin at aligned addresses.
+	alignments := [6]uint{1, 1, align_of(bac.Reloc), align_of(bac.Sloc), align_of(bac.Cfi_Op), align_of(bac.Dbg_Location)}
 	arenas: [6]arna.Allocator
-	for &arena in arenas do assert(arna.init(&arena, 16 * 1024 * 1024) == nil)
+	starts: [6]uint
+	for &view, i in arenas {
+		arena := &block.arenas[i]
+		start := mem.align_forward_uint(arena.pos, alignments[i])
+		assert(start <= arena.commited)
+		starts[i] = start
+		view = {
+			ptr = arena.ptr[start:],
+			commited = arena.commited - start,
+			reserved = arena.reserved - start,
+		}
+	}
 	out := lb_emit_proc_code(
 		p,
 		{&arenas[0], &arenas[1], &arenas[2], &arenas[3], &arenas[4], &arenas[5]},
-		m.abi_regalloc_mode,
+		mode,
 	)
-	out.code = slice.clone(out.code, m.allocator)
-	out.constants = slice.clone(out.constants, m.allocator)
-	out.relocs = slice.clone(out.relocs, m.allocator)
-	out.slocs = slice.clone(out.slocs, m.allocator)
-	out.cfi = slice.clone(out.cfi, m.allocator)
-	out.dbg_locs = slice.clone(out.dbg_locs, m.allocator)
-	m.elf_procs[p.value.id].out = out
-	for &arena in arenas do arna.destroy(&arena)
+	for view, i in arenas {
+		block.arenas[i].pos = starts[i] + view.pos
+		block.arenas[i].commited = starts[i] + view.commited
+	}
+	return out
 }

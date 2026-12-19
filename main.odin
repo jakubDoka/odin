@@ -1,5 +1,6 @@
 package odinc2
 
+import jobs "pool"
 import "backend"
 import "checker"
 import "core:flags"
@@ -7,6 +8,7 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:strings"
+import "core:time"
 
 Command_Flags :: struct {
 	pkg:                       string `args:"pos=0,required"`,
@@ -63,9 +65,13 @@ run :: proc(args: []string) -> int {
 	mem.dynamic_arena_init(&temporary, heap, heap)
 	defer mem.dynamic_arena_destroy(&permanent)
 	defer mem.dynamic_arena_destroy(&temporary)
-	context.allocator = mem.dynamic_arena_allocator(&permanent)
-	context.temp_allocator = mem.dynamic_arena_allocator(&temporary)
-	checker.global_permanent_allocator = context.allocator
+	// common_memory.cpp:573-611: an allocator resolves the calling thread's arena
+	// on every call, so a container made here and grown by a pool worker never
+	// allocates from this thread's arena (upstream asserts the arena's owner).
+	context.allocator = jobs.permanent_allocator()
+	context.temp_allocator = jobs.temporary_allocator()
+	jobs.bind_main_arenas(rawptr(&permanent), rawptr(&temporary))
+	defer jobs.bind_main_arenas(nil, nil)
 
 	checker.init_string_interner()
 	checker.init_global_error_collector()
@@ -179,6 +185,13 @@ run :: proc(args: []string) -> int {
 		return 1
 	}
 
+	thread_count := jobs.thread_count(options.thread_count) or_else 0
+	if thread_count == 0 {
+		return 1
+	}
+	bc.thread_count = thread_count
+	jobs.init_worker_arenas(thread_count)
+	defer jobs.destroy_worker_arenas()
 	checker.init_global_thread_pool()
 	defer checker.thread_pool_destroy(&checker.global_thread_pool)
 	checker.init_universal()
@@ -193,33 +206,10 @@ run :: proc(args: []string) -> int {
 		return 1
 	}
 	defer checker.destroy_parser(parser)
-	parser.package_parsed_proc =
-		checker.check_collect_package_entities_worker_proc
-
-	if checker.parse_packages(parser, init_filename) != checker.ParseFile_None {
-		assert(
-			checker.any_errors(),
-			"parse_packages failed but no error was reported.",
-		)
-	}
-	if checker.any_errors() {
-		checker.print_all_errors()
-		return 1
-	}
-	checker.release_held_errors()
 	defer checker.destroy_checker(c)
-
-	checker.check_parsed_files(c)
-	if !bc.ignore_unused_defineables {
-		checker.check_defines(bc, c)
-	}
-	if bc.export_semantics_format != checker.SemanticsFormat_Invalid {
-		checker.export_semantics(c)
-	}
-	if checker.any_errors() || checker.any_warnings() {
-		checker.print_all_errors()
-	}
-	if checker.any_errors() {
+	frontend := Frontend{c = c, init_filename = init_filename}
+	jobs.run(thread_count, run_frontend, &frontend)
+	if !frontend.ok {
 		return 1
 	}
 	if build {
@@ -239,6 +229,7 @@ run :: proc(args: []string) -> int {
 			out,
 			options.plain_atomics,
 			options.unsupported == "error",
+			thread_count,
 			options.odin_swiftself,
 		) {
 			return 1
@@ -406,6 +397,9 @@ apply_flags :: proc(
 			return
 		}
 		checker.map_set(&bc.defined_values, key, value)
+	}
+	if options.plain_atomics {
+		checker.map_set(&bc.defined_values, "ODINC2_PLAIN_ATOMICS", "true")
 	}
 
 	if options.target != "" {
@@ -593,4 +587,63 @@ init_terminal :: proc() {
 		forced ||
 		(term != "dumb" && os.is_tty(os.stderr)) ||
 		strings.equal_fold(odin_terminal, "ansi")
+}
+
+Frontend :: struct {
+	c:             ^checker.Checker,
+	init_filename: string,
+	ok:            bool,
+}
+
+run_frontend :: proc(index: int, data: rawptr) {
+	pool := &checker.global_thread_pool
+	parallel_parse := jobs.thread_pool_thread_count(pool) > 1
+	if parallel_parse {
+		context.allocator = jobs.permanent_allocator()
+		context.temp_allocator = jobs.temporary_allocator()
+	}
+	if index != 0 {
+		jobs.thread_pool_thread_proc(pool, index)
+		return
+	}
+	jobs.thread_pool_bind(pool, index)
+	defer jobs.thread_pool_unbind()
+
+	frontend := (^Frontend)(data)
+	c := frontend.c
+	parser := c.parser
+	bc := &checker.build_context
+	// main.cpp:4876
+	parser.package_parsed_proc = checker.check_collect_package_entities_worker_proc
+
+	_, profile := os.lookup_env("ODINC2_FRONTEND_STATS", context.allocator)
+	start: time.Tick
+	if profile do start = time.tick_now()
+	if checker.parse_packages(parser, frontend.init_filename) != checker.ParseFile_None {
+		assert(
+			checker.any_errors(),
+			"parse_packages failed but no error was reported.",
+		)
+	}
+	// The workers stay in the pool until the checker is done, as in main.cpp.
+	defer if parallel_parse do jobs.thread_pool_stop(pool)
+	if profile do fmt.eprintf("[frontend] parse=%v\n", time.tick_since(start))
+	if checker.any_errors() {
+		checker.print_all_errors()
+		return
+	}
+	if profile do start = time.tick_now()
+	checker.release_held_errors()
+	checker.check_parsed_files(c)
+	if !bc.ignore_unused_defineables {
+		checker.check_defines(bc, c)
+	}
+	if bc.export_semantics_format != checker.SemanticsFormat_Invalid {
+		checker.export_semantics(c)
+	}
+	if checker.any_errors() || checker.any_warnings() {
+		checker.print_all_errors()
+	}
+	frontend.ok = !checker.any_errors()
+	if profile do fmt.eprintf("[frontend] check=%v\n", time.tick_since(start))
 }

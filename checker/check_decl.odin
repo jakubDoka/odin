@@ -153,7 +153,7 @@ check_init_variable :: proc(
 		e.type = t
 	}
 
-	e.parent_proc_decl = ctx.curr_proc_decl
+	sync.atomic_store(&e.parent_proc_decl, ctx.curr_proc_decl)
 	check_assignment(ctx, operand, e.type, context_name)
 	if operand.mode == Addressing_Invalid {
 		return nil
@@ -269,7 +269,7 @@ override_entity_in_scope :: proc(
 	scope_map_replace(&found_scope.elements, original_intern, hash, new_entity)
 	rw_mutex_unlock(&found_scope.mutex)
 
-	original_entity.flags |= EntityFlag_Overridden
+	sync.atomic_or(&original_entity.flags, EntityFlag_Overridden)
 	original_entity.type = new_entity.type
 	original_entity.kind = new_entity.kind
 	original_entity.decl_info = new_entity.decl_info
@@ -419,18 +419,15 @@ check_proc_decl :: proc(ctx: ^CheckerContext, e: ^Entity, d: ^DeclInfo) {
 		check_decl_attributes(ctx, d.attributes, &proc_decl_attribute_, &ac)
 	}
 	if ac.test {
-		e.flags |= EntityFlag_Test
-	}
+		sync.atomic_or(&e.flags, EntityFlag_Test)}
 	if ac.init && ac.fini {
 		error(
 			e.token,
 			"A procedure cannot be both declared as @(init) and @(fini)",
 		)
 	} else if ac.init {
-		e.flags |= EntityFlag_Init
-	} else if ac.fini {
-		e.flags |= EntityFlag_Fini
-	}
+		sync.atomic_or(&e.flags, EntityFlag_Init)} else if ac.fini {
+		sync.atomic_or(&e.flags, EntityFlag_Fini)}
 	if build_context.disable_init_fini &&
 	   (e.flags & (EntityFlag_Init | EntityFlag_Fini)) != 0 {
 		error(
@@ -439,8 +436,7 @@ check_proc_decl :: proc(ctx: ^CheckerContext, e: ^Entity, d: ^DeclInfo) {
 		)
 	}
 	if ac.set_cold {
-		e.flags |= EntityFlag_Cold
-	}
+		sync.atomic_or(&e.flags, EntityFlag_Cold)}
 	e.Procedure.optimization_mode = ProcedureOptimizationMode(
 		ac.optimization_mode,
 	)
@@ -489,8 +485,7 @@ check_proc_decl :: proc(ctx: ^CheckerContext, e: ^Entity, d: ^DeclInfo) {
 			"A procedure cannot be marked with both @(instrumentation_enter) and @(instrumentation_exit)",
 		)
 		has_instrumentation = false
-		e.flags |= EntityFlag_Require
-	} else if ac.instrumentation_enter {
+		sync.atomic_or(&e.flags, EntityFlag_Require)} else if ac.instrumentation_enter {
 		init_core_source_code_location(ctx.checker)
 		if !is_valid_instrumentation_call(e.type) {
 			init_core_source_code_location(ctx.checker)
@@ -517,8 +512,7 @@ check_proc_decl :: proc(ctx: ^CheckerContext, e: ^Entity, d: ^DeclInfo) {
 			ctx.info.instrumentation_enter_entity = e
 		}
 		has_instrumentation = false
-		e.flags |= EntityFlag_Require
-	} else if ac.instrumentation_exit {
+		sync.atomic_or(&e.flags, EntityFlag_Require)} else if ac.instrumentation_exit {
 		init_core_source_code_location(ctx.checker)
 		if !is_valid_instrumentation_call(e.type) {
 			s := type_to_string(e.type)
@@ -544,8 +538,7 @@ check_proc_decl :: proc(ctx: ^CheckerContext, e: ^Entity, d: ^DeclInfo) {
 			ctx.info.instrumentation_exit_entity = e
 		}
 		has_instrumentation = false
-		e.flags |= EntityFlag_Require
-	}
+		sync.atomic_or(&e.flags, EntityFlag_Require)}
 	e.Procedure.has_instrumentation = has_instrumentation
 	e.Procedure.no_sanitize_address = ac.no_sanitize_address
 	e.Procedure.no_sanitize_memory = ac.no_sanitize_memory
@@ -601,8 +594,7 @@ check_proc_decl :: proc(ctx: ^CheckerContext, e: ^Entity, d: ^DeclInfo) {
 	}
 	if ac.has_disabled_proc {
 		if ac.disabled_proc {
-			e.flags |= EntityFlag_Disabled
-		}
+			sync.atomic_or(&e.flags, EntityFlag_Disabled)}
 		t := base_type(e.type)
 		assert(t.kind == Type_Proc)
 		if t.Proc.result_count != 0 {
@@ -616,12 +608,9 @@ check_proc_decl :: proc(ctx: ^CheckerContext, e: ^Entity, d: ^DeclInfo) {
 	is_foreign := e.Procedure.is_foreign
 	is_export := e.Procedure.is_export
 	if len(ac.linkage) != 0 {
-		if ac.linkage == "internal" {e.flags |= EntityFlag_CustomLinkage_Internal
-		} else if ac.linkage ==
-		   "strong" {e.flags |= EntityFlag_CustomLinkage_Strong
-		} else if ac.linkage == "weak" {e.flags |= EntityFlag_CustomLinkage_Weak
-		} else if ac.linkage ==
-		   "link_once" {e.flags |= EntityFlag_CustomLinkage_LinkOnce}
+		if ac.linkage == "internal" {sync.atomic_or(&e.flags, EntityFlag_CustomLinkage_Internal)} else if ac.linkage ==
+		   "strong" {sync.atomic_or(&e.flags, EntityFlag_CustomLinkage_Strong)} else if ac.linkage == "weak" {sync.atomic_or(&e.flags, EntityFlag_CustomLinkage_Weak)} else if ac.linkage ==
+		   "link_once" {sync.atomic_or(&e.flags, EntityFlag_CustomLinkage_LinkOnce)}
 		if is_foreign && (e.flags & EntityFlag_CustomLinkage_Internal) != 0 {
 			error(
 				e.token,
@@ -630,7 +619,7 @@ check_proc_decl :: proc(ctx: ^CheckerContext, e: ^Entity, d: ^DeclInfo) {
 		}
 	}
 	if ac.require_declaration {
-		e.flags |= EntityFlag_Require
+		sync.atomic_or(&e.flags, EntityFlag_Require)
 		pl.inlining = ProcInlining_no_inline
 	}
 	if e.pkg != nil &&
@@ -770,8 +759,7 @@ check_proc_decl :: proc(ctx: ^CheckerContext, e: ^Entity, d: ^DeclInfo) {
 		}
 	}
 	if len(e.Procedure.link_name) > 0 {
-		e.flags |= EntityFlag_CustomLinkName
-	}
+		sync.atomic_or(&e.flags, EntityFlag_CustomLinkName)}
 }
 
 check_try_override_const_decl :: proc(
@@ -894,7 +882,7 @@ check_init_constant :: proc(
 	if is_type_any(e.type) {
 		error(e.token, "Illegal declaration of a constant 'any' value")
 	}
-	e.parent_proc_decl = ctx.curr_proc_decl
+	sync.atomic_store(&e.parent_proc_decl, ctx.curr_proc_decl)
 	e.Constant.value = operand.value
 }
 
@@ -988,7 +976,7 @@ clone_enum_type :: proc(
 			&e.identifier,
 			clone_ast(sync.atomic_load(&old.identifier)),
 		)
-		e.flags |= EntityFlag_Visited
+		sync.atomic_or(&e.flags, EntityFlag_Visited)
 		sync.atomic_store(&e.state, EntityState_Resolved)
 		e.Constant.flags = old.Constant.flags
 		e.Constant.docs = old.Constant.docs
@@ -1222,7 +1210,7 @@ check_const_decl :: proc(
 		e.type = t_invalid
 		return
 	}
-	e.flags |= EntityFlag_Visited
+	sync.atomic_or(&e.flags, EntityFlag_Visited)
 	if type_expr != nil {
 		e.type = check_type(ctx, type_expr)
 		if are_types_identical(e.type, t_typeid) {
@@ -1580,7 +1568,7 @@ init_entity_foreign_library :: proc(
 		} else {
 			// TODO(bill): Extra stuff to do with library names?
 			foreign_library^ = found
-			found.flags |= EntityFlag_Used
+			sync.atomic_or(&found.flags, EntityFlag_Used)
 			add_entity_use(ctx, ident, found)
 			return found
 		}
@@ -1892,8 +1880,7 @@ check_target_feature_attributes :: proc(
 			ac.require_target_feature,
 			nil,
 		) {
-			entity.flags |= EntityFlag_Disabled
-		}
+			sync.atomic_or(&entity.flags, EntityFlag_Disabled)}
 	} else if len(ac.enable_target_feature) != 0 {
 		// NOTE: disallow wasm, features on that arch are always global to the module.
 		if is_arch_wasm() {
@@ -2096,7 +2083,7 @@ check_global_variable_decl :: proc(
 		e.type = t_invalid
 		return
 	}
-	e.flags |= EntityFlag_Visited
+	sync.atomic_or(&e.flags, EntityFlag_Visited)
 	ac := make_attribute_context(e.Variable.link_prefix, e.Variable.link_suffix)
 	ac.init_expr_list_count = init_expr != nil ? 1 : 0
 	decl := decl_info_of_entity(e)
@@ -2106,13 +2093,13 @@ check_global_variable_decl :: proc(
 		check_decl_attributes(ctx, decl.attributes, &var_decl_attribute_, &ac)
 	}
 	if ac.require_declaration {
-		e.flags |= EntityFlag_Require
+		sync.atomic_or(&e.flags, EntityFlag_Require)
 		mpsc_enqueue(&ctx.info.required_global_variable_queue, e)
 	}
 	e.Variable.thread_local_model = ac.thread_local_model
 	e.Variable.is_export = ac.is_export
 	e.Variable.custom_align = ac.align
-	e.flags &~= EntityFlag_Static
+	sync.atomic_and(&e.flags, ~u64(EntityFlag_Static))
 	if ac.is_static {
 		error(
 			e.token,
@@ -2193,8 +2180,7 @@ check_global_variable_decl :: proc(
 		add_link_name_use(ctx.info, name, e, decl, LinkNameUse_Variable)
 	}
 	if len(e.Variable.link_name) > 0 {
-		e.flags |= EntityFlag_CustomLinkName
-	}
+		sync.atomic_or(&e.flags, EntityFlag_CustomLinkName)}
 	if init_expr == nil {
 		if type_expr == nil {
 			e.type = t_invalid
@@ -2667,16 +2653,14 @@ check_entity_decl :: proc(
 			set_context := (c.scope.flags & ScopeFlag_File) == 0
 			prev_flags := c.scope.flags
 			defer if set_context {
-				c.scope.flags = prev_flags
+				sync.atomic_store(&c.scope.flags, prev_flags)
 			}
 			if set_context {
 				if (check_feature_flags(ctx, d.decl_node) &
 					   OptInFeatureFlag_GlobalContext) !=
 				   0 {
-					c.scope.flags |= ScopeFlag_ContextDefined
-				} else {
-					c.scope.flags &~= u32(ScopeFlag_ContextDefined)
-				}
+					sync.atomic_or(&c.scope.flags, ScopeFlag_ContextDefined)} else {
+					sync.atomic_and(&c.scope.flags, ~u32(ScopeFlag_ContextDefined))}
 			}
 			global_group_check_edge(ctx, e)
 			sync.atomic_store(&e.parent_proc_decl, c.curr_proc_decl)
@@ -2833,8 +2817,7 @@ check_proc_body :: proc(
 						if f.kind == Entity_Variable {
 							uvar := alloc_entity_using_variable(e, f.token, f.type, nil)
 							if is_value {
-								uvar.flags |= EntityFlag_Value
-							}
+								sync.atomic_or(&uvar.flags, EntityFlag_Value)}
 							puv := ProcUsingVar{e, uvar}
 							append(&using_entities, puv)
 						}

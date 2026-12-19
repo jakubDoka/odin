@@ -1,21 +1,17 @@
 package checker
 
+import jobs "../pool"
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
+import "core:mem/virtual"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:unicode/utf8"
 
-// The backend scopes context.allocator to per-procedure arenas, so permanent
-// data such as cached type offsets must not follow it.
-global_permanent_allocator: Allocator
-
-permanent_allocator :: proc() -> Allocator {
-	if global_permanent_allocator.procedure == nil do return heap_allocator()
-	return global_permanent_allocator
-}
+// common_memory.cpp:605-611
+permanent_allocator :: jobs.permanent_allocator
 temporary_allocator :: proc() -> Allocator {return context.temp_allocator}
 heap_allocator :: runtime.heap_allocator
 
@@ -500,84 +496,245 @@ string_hash_string :: proc(s: string) -> StringHashKey {
 	return {s, string_hash(s)}
 }
 
-@(private = "file")
-interned_ids: map[string]InternedString
-
-@(private = "file")
-interned_strings: [dynamic]string
-
+// string_interner.cpp:1-55
+STRING_INTERNER_CELL_WIDTH :: 7 // one cache line per cell
+STRING_INTERNER_MUTEX_STRIPE_COUNT :: 1024
+STRING_INTERNER_MUTEX_STRIPE_MASK :: STRING_INTERNER_MUTEX_STRIPE_COUNT - 1
+STRING_INTERNER_THREAD_LOCAL_SIZE :: 2 * 1024 * 1024
+STRING_INTERN_CACHE_LINE :: 2 * GB_CACHE_LINE_SIZE
+StringInternCell :: struct #align(GB_CACHE_LINE_SIZE) {
+	hashes:  [STRING_INTERNER_CELL_WIDTH]u32,
+	offsets: [STRING_INTERNER_CELL_WIDTH]InternedString,
+	next:    ^StringInternCell,
+}
+PaddedMutex :: struct #align(STRING_INTERN_CACHE_LINE) {
+	m: BlockingMutex,
+}
+PaddedI64 :: struct #align(STRING_INTERN_CACHE_LINE) {
+	value: i64,
+}
+StringInterner :: struct {
+	cells:       [^]StringInternCell,
+	cell_mask:   u64,
+	mutexes:     [STRING_INTERNER_MUTEX_STRIPE_COUNT]PaddedMutex,
+	arena:       StaticArena,
+	arena_mutex: PaddedMutex,
+	track_count: bool,
+	count:       PaddedI64,
+}
+@(private)
+g_string_interner: ^StringInterner
 g_interned_blank_ident: InternedString
 
-init_string_interner :: proc() {
-	assert(interned_ids == nil)
-	ids, err := make(map[string]InternedString, 16, permanent_allocator())
+StringInternerThreadLocalArena :: struct {
+	data:   [^]byte,
+	cursor: int,
+}
+@(private, thread_local)
+g_interner_arena: StringInternerThreadLocalArena
+
+// common_memory.cpp:140-189
+StaticArena :: struct {
+	data:              [^]byte,
+	used:              int,
+	committed:         int,
+	reserved:          int,
+	commit_block_size: int,
+}
+STATIC_ARENA_DEFAULT_COMMIT_BLOCK_SIZE :: 8 << 20
+
+@(private)
+static_arena_init :: proc(arena: ^StaticArena, reserve_size, commit_block_size: int) {
+	assert(reserve_size > 0 && (reserve_size & (reserve_size - 1)) == 0)
+	assert(commit_block_size > 0 && (commit_block_size & (commit_block_size - 1)) == 0)
+	assert(commit_block_size <= reserve_size)
+	data, err := virtual.reserve(uint(reserve_size))
 	shim_alloc_assert(err)
-	interned_ids = ids
-	interned_strings.allocator = permanent_allocator()
+	arena.data = raw_data(data)
+	arena.reserved = reserve_size
+	arena.commit_block_size = commit_block_size
+}
+
+@(private)
+static_arena_commit_memory :: proc(arena: ^StaticArena, amount: int) {
+	blocks := (amount + arena.commit_block_size - 1) / arena.commit_block_size
+	total_amount := blocks * arena.commit_block_size
+	if total_amount > arena.reserved - arena.committed {
+		total_amount = arena.reserved - arena.committed
+	}
+	err := virtual.commit(&arena.data[arena.committed], uint(total_amount))
+	shim_alloc_assert(err)
+	arena.committed += total_amount
+}
+
+@(private)
+static_arena_alloc :: proc(arena: ^StaticArena, size, alignment: int) -> rawptr {
+	assert(alignment > 0 && (alignment & (alignment - 1)) == 0)
+	size := int(align_formula(i64(size), i64(alignment)))
+	curr := uintptr(arena.data) + uintptr(arena.used)
+	curr = uintptr(align_formula(i64(curr), i64(alignment)))
+	end := curr + uintptr(size)
+	used := int(end - uintptr(arena.data))
+	if used > arena.committed {
+		needed := used - arena.committed
+		static_arena_commit_memory(arena, needed)
+	}
+	assert(used <= arena.committed, "out of memory for the static arena")
+	arena.used = used
+	return rawptr(curr)
+}
+
+// string_interner.cpp:60-99
+init_string_interner :: proc() {
+	arena: StaticArena
+	static_arena_init(&arena, 1 << 30, STATIC_ARENA_DEFAULT_COMMIT_BLOCK_SIZE)
+	interner := (^StringInterner)(static_arena_alloc(&arena, size_of(StringInterner), STRING_INTERN_CACHE_LINE))
+	interner.arena = arena
+
+	cell_size :: 1 << 16 // TODO(bill): is this AMD64 specific or does this also improve things on ARM64 too?
+	cell_mask :: cell_size - 1
+	interner.cell_mask = cell_mask
+	interner.cells = ([^]StringInternCell)(static_arena_alloc(
+		&interner.arena, cell_size * size_of(StringInternCell), STRING_INTERN_CACHE_LINE,
+	))
+	interner.track_count = false
+
+	g_string_interner = interner
 	g_interned_blank_ident = string_interner_insert("_")
 }
 
 string_interner_load :: proc(interned: InternedString) -> string {
+	interner := g_string_interner
 	if interned.value == 0 {
 		return ""
 	}
-	return interned_strings[interned.value - 1]
+	base := ([^]byte)(uintptr(interner) + uintptr(interned.value))
+	str_len := (^u32)(base)^
+	return string(base[4:4 + str_len])
 }
 
 string_interner_load_cstring :: proc(interned: InternedString) -> cstring {
+	interner := g_string_interner
 	if interned.value == 0 {
 		return ""
 	}
-	return cstring(raw_data(string_interner_load(interned)))
+	base := ([^]byte)(uintptr(interner) + uintptr(interned.value))
+	return cstring(&base[4])
 }
 
+// string_interner.cpp:107-114
 interned_string_hash :: proc(interned: InternedString) -> u32 {
 	return string_hash(string_interner_load(interned))
 }
 
 interned_string_is_blank :: proc(interned: InternedString) -> bool {
-	return interned.value != 0 && interned == g_interned_blank_ident
+	return interned == g_interned_blank_ident
 }
 
+// string_interner.cpp:115-194
 string_interner_insert :: proc(
 	str: string,
 	hash: u32 = 0,
 	new_hash_: ^u32 = nil,
 ) -> InternedString {
-	if new_hash_ != nil {
-		new_hash_^ = string_hash(str) if hash == 0 || str == "" else hash
-	}
+	hash := hash
 	if str == "" {
+		if new_hash_ != nil do new_hash_^ = string_hash("")
 		return {}
 	}
-	if interned_ids == nil {
+	if g_string_interner == nil {
 		init_string_interner()
 	}
-	if interned, found := interned_ids[str]; found {
-		return interned
+	interner := g_string_interner
+
+	if hash == 0 do hash = string_hash(str)
+	if new_hash_ != nil do new_hash_^ = hash
+
+	cell_idx := u64(hash) & interner.cell_mask
+	cell := &interner.cells[cell_idx]
+	for {
+		next := sync.atomic_load_explicit(&cell.next, .Acquire)
+		for i in 0 ..< STRING_INTERNER_CELL_WIDTH {
+			if sync.atomic_load_explicit(&cell.hashes[i], .Acquire) == hash {
+				to_compare := string_interner_load(cell.offsets[i])
+				if to_compare == str do return cell.offsets[i]
+			}
+		}
+		if next == nil do break
+		cell = next
 	}
 
-	// The interner serves both counted strings and NUL-terminated strings.
-	a := interned_strings.allocator
-	data, alloc_err := make([]byte, len(str) + 1, a)
-	shim_alloc_assert(alloc_err)
-	copy(data, str)
-	s := string(data[:len(str)])
-	_, append_err := append(&interned_strings, s)
-	shim_alloc_assert(append_err)
-	count := len(interned_strings)
-	assert(u64(count) <= u64(max(u32)))
-	interned := InternedString{u32(count)}
-	shim_map_insert(&interned_ids, s, interned)
-	return interned
+	mutex_cell := cell_idx & STRING_INTERNER_MUTEX_STRIPE_MASK
+	m := &interner.mutexes[mutex_cell]
+	mutex_lock(&m.m)
+	defer mutex_unlock(&m.m)
+
+	load_cell: ^StringInternCell
+	for cell != nil {
+		for i in 0 ..< STRING_INTERNER_CELL_WIDTH {
+			if sync.atomic_load_explicit(&cell.hashes[i], .Relaxed) == hash {
+				// string check
+				to_compare := string_interner_load(cell.offsets[i])
+				if to_compare == str do return cell.offsets[i]
+			}
+		}
+		load_cell = cell
+		cell = sync.atomic_load_explicit(&cell.next, .Relaxed)
+	}
+
+	data_to_allocate := 4 + len(str) + 1
+	data := ([^]byte)(string_interner_thread_local_arena_alloc(&g_interner_arena, data_to_allocate, 8))
+	str_len := u32(len(str))
+	(^u32)(data)^ = str_len
+	copy(data[4:4 + str_len], str)
+	data[4 + str_len] = 0
+	offset := InternedString{u32(uintptr(data) - uintptr(interner))}
+
+	for i in 0 ..< STRING_INTERNER_CELL_WIDTH {
+		if sync.atomic_load_explicit(&load_cell.hashes[i], .Relaxed) == 0 {
+			load_cell.offsets[i] = offset
+			sync.atomic_store_explicit(&load_cell.hashes[i], hash, .Release)
+			if interner.track_count do sync.atomic_add_explicit(&interner.count.value, 1, .Relaxed)
+			return offset
+		}
+	}
+
+	new_cell := (^StringInternCell)(string_interner_thread_local_arena_alloc(
+		&g_interner_arena, size_of(StringInternCell), align_of(StringInternCell),
+	))
+	new_cell.offsets[0] = offset
+	sync.atomic_store_explicit(&new_cell.hashes[0], hash, .Relaxed)
+	sync.atomic_store_explicit(&load_cell.next, new_cell, .Release)
+
+	if interner.track_count do sync.atomic_add_explicit(&interner.count.value, 1, .Relaxed)
+	return offset
 }
 
+// string_interner.cpp:196-205
 string_intern_cstring :: proc(str: string, hash_: ^u32 = nil) -> cstring {
 	return string_interner_load_cstring(string_interner_insert(str, 0, hash_))
 }
 
 string_intern_string :: proc(str: string, hash_: ^u32 = nil) -> string {
 	return string_interner_load(string_interner_insert(str, 0, hash_))
+}
+
+// string_interner.cpp:217-233
+@(private)
+string_interner_thread_local_arena_alloc :: proc(tl_arena: ^StringInternerThreadLocalArena, size, alignment: int) -> rawptr {
+	if tl_arena.data == nil do tl_arena.cursor = STRING_INTERNER_THREAD_LOCAL_SIZE
+	new_head := int(align_formula(i64(tl_arena.cursor), i64(alignment)))
+	cursor := new_head + size
+	if cursor > STRING_INTERNER_THREAD_LOCAL_SIZE {
+		mutex_lock(&g_string_interner.arena_mutex.m)
+		tl_arena.data = ([^]byte)(static_arena_alloc(&g_string_interner.arena, STRING_INTERNER_THREAD_LOCAL_SIZE, 4096))
+		tl_arena.cursor = 0
+		mutex_unlock(&g_string_interner.arena_mutex.m)
+		return string_interner_thread_local_arena_alloc(tl_arena, size, alignment)
+	}
+	return_head := &tl_arena.data[new_head]
+	tl_arena.cursor = cursor
+	return return_head
 }
 
 gb_string_make_reserve :: proc(a: Allocator, capacity: int) -> gbString {
@@ -787,9 +944,9 @@ futex_broadcast :: proc(addr: ^Futex) {
 	sync.futex_broadcast((^sync.Futex)(addr))
 }
 
+// threading.cpp:131-139
 wait_signal_until_available :: proc(ws: ^Wait_Signal) {
-	// With no other producer, only an already signalled wait can succeed.
-	assert(sync.atomic_load(&ws.futex) != 0, "unsignalled checker wait")
+	if sync.atomic_load(&ws.futex) == 0 do sync.futex_wait((^sync.Futex)(&ws.futex), 0)
 }
 
 wait_signal_set :: proc(ws: ^Wait_Signal) {
@@ -797,100 +954,199 @@ wait_signal_set :: proc(ws: ^Wait_Signal) {
 	futex_broadcast(&ws.futex)
 }
 
-current_thread_index :: proc() -> int {return 0}
+current_thread_index :: jobs.current_thread_index
+thread_pool_thread_count :: jobs.thread_pool_thread_count
+thread_wait_for_owner :: jobs.thread_wait_for_owner
 
-thread_pool_thread_count :: proc(pool: ^ThreadPool) -> int {return 1}
-
-thread_wait_for_owner :: proc(futex: ^Futex, value, owner: i32) -> bool {
-	if sync.atomic_load(futex) != value {
-		return true
-	}
-	assert(
-		owner == i32(current_thread_index() + 1),
-		"unsignalled checker wait has no current-thread owner",
-	)
-	return false
-}
-
+// queue.cpp:24-35
 mpsc_init :: proc(q: ^MPSCQueue($T), allocator := context.allocator) {
-	assert(q.items.allocator.procedure == nil)
-	q.items.allocator = allocator
-	q.read_index = 0
+	sync.atomic_store_explicit(&q.sentinel.next, nil, .Relaxed)
+	sync.atomic_store_explicit(&q.head, &q.sentinel, .Relaxed)
+	sync.atomic_store_explicit(&q.tail, &q.sentinel, .Relaxed)
+	sync.atomic_store_explicit(&q.count, 0, .Relaxed)
 }
 
 mpsc_destroy :: proc(q: ^MPSCQueue($T)) {
-	assert(mpsc_count(q) == 0)
-	delete(q.items)
-	q^ = {}
+	assert(sync.atomic_load(&q.count) == 0)
+}
+
+// queue.cpp:37-63
+@(private)
+mpsc_alloc_node :: proc(q: ^MPSCQueue($T), value: T) -> ^MPSCNode(T) {
+	node := permanent_alloc_item(MPSCNode(T))
+	node.value = value
+	return node
+}
+
+@(private)
+mpsc_free_node :: proc(q: ^MPSCQueue($T), node: ^MPSCNode(T)) {
+	// TODO(bill): determine a good way to handle the freed nodes rather than letting them leak
+}
+
+@(private)
+mpsc_enqueue_node :: proc(q: ^MPSCQueue($T), node: ^MPSCNode(T)) -> int {
+	sync.atomic_store_explicit(&node.next, nil, .Relaxed)
+	prev := sync.atomic_exchange_explicit(&q.head, node, .Acq_Rel)
+	sync.atomic_store_explicit(&prev.next, node, .Release)
+	count := 1 + sync.atomic_add_explicit(&q.count, 1, .Relaxed)
+	return count
 }
 
 mpsc_enqueue :: proc(q: ^MPSCQueue($T), value: T) -> int {
-	fifo_push(&q.items, &q.read_index, value)
-	return mpsc_count(q)
+	node := mpsc_alloc_node(q, value)
+	return mpsc_enqueue_node(q, node)
 }
 
+// queue.cpp:66-79
 mpsc_dequeue :: proc(q: ^MPSCQueue($T), value_: ^T) -> bool {
-	return fifo_pop(&q.items, &q.read_index, value_)
+	tail := sync.atomic_load_explicit(&q.tail, .Relaxed)
+	next := sync.atomic_load_explicit(&tail.next, .Relaxed)
+	if next != nil {
+		sync.atomic_store_explicit(&q.tail, next, .Relaxed)
+		if value_ != nil do value_^ = next.value
+		sync.atomic_sub_explicit(&q.count, 1, .Relaxed)
+		mpsc_free_node(q, tail)
+		return true
+	}
+	assert(sync.atomic_load_explicit(&q.count, .Acquire) == 0)
+	return false
 }
 
 mpsc_count :: proc(q: ^MPSCQueue($T)) -> int {
-	return len(q.items) - q.read_index
+	return sync.atomic_load(&q.count)
+}
+
+// queue.cpp:108-147
+@(private)
+mpmc_allocator :: proc() -> Allocator {
+	return heap_allocator()
+}
+
+@(private)
+mpmc_internal_init_indices :: proc(indices: []MPMCQueueAtomicIdx, offset, size: i32) {
+	assert(offset % 8 == 0)
+	assert(size % 8 == 0)
+	// NOTE(bill): pretend it's not atomic for performance
+	for i := offset; i < size; i += 8 {
+		indices[i + 0] = i + 0
+		indices[i + 1] = i + 1
+		indices[i + 2] = i + 2
+		indices[i + 3] = i + 3
+		indices[i + 4] = i + 4
+		indices[i + 5] = i + 5
+		indices[i + 6] = i + 6
+		indices[i + 7] = i + 7
+	}
 }
 
 mpmc_init :: proc(q: ^MPMCQueue($T), size_i: int) {
-	assert(q.items.allocator.procedure == nil)
-	items, err := make([dynamic]T, 0, max(8, size_i), heap_allocator())
-	shim_alloc_assert(err)
-	q.items = items
-	q.read_index = 0
+	size_i := size_i
+	if size_i < 8 do size_i = 8
+	assert(size_i < int(max(i32)))
+	size := i32(next_pow2(i64(size_i)))
+	assert(size > 0 && (size & (size - 1)) == 0)
+
+	q.mask = size - 1
+	a := mpmc_allocator()
+	q.nodes = make([]T, size, a)
+	q.indices = make([]MPMCQueueAtomicIdx, size, a)
+	mpmc_internal_init_indices(q.indices, 0, q.mask + 1)
 }
 
+// queue.cpp:151-181
 mpmc_destroy :: proc(q: ^MPMCQueue($T)) {
-	delete(q.items)
-	q^ = {}
+	a := mpmc_allocator()
+	delete(q.nodes, a)
+	delete(q.indices, a)
 }
 
-mpmc_enqueue :: proc(q: ^MPMCQueue($T), data: T) -> i32 {
-	count := len(q.items) - q.read_index
-	assert(count < int(max(i32)))
-	fifo_push(&q.items, &q.read_index, data)
-	return i32(count)
-}
-
-mpmc_dequeue :: proc(q: ^MPMCQueue($T), data_: ^T) -> bool {
-	return fifo_pop(&q.items, &q.read_index, data_)
-}
-
-@(private = "file")
-fifo_push :: proc(items: ^[dynamic]$T, read_index: ^int, value: T) {
-	if len(items^) == cap(items^) && read_index^ >= len(items^) / 2 {
-		pending := len(items^) - read_index^
-		copy(items^[:pending], items^[read_index^:])
-		shim_alloc_assert(resize(items, pending))
-		read_index^ = 0
+@(private)
+mpmc_internal_grow :: proc(q: ^MPMCQueue($T)) -> bool {
+	a := mpmc_allocator()
+	mutex_lock(&q.mutex)
+	defer mutex_unlock(&q.mutex)
+	old_size := q.mask + 1
+	new_size := old_size * 2
+	nodes, nodes_err := mem.resize(raw_data(q.nodes), int(old_size) * size_of(T), int(new_size) * size_of(T), align_of(T), a)
+	if nodes_err != nil {
+		fmt.panicf("Unable to resize enqueue: %d -> %d", old_size, new_size)
 	}
-	_, err := append(items, value)
-	shim_alloc_assert(err)
-}
-
-@(private = "file")
-fifo_pop :: proc(items: ^[dynamic]$T, read_index: ^int, value: ^T) -> bool {
-	if read_index^ == len(items^) {
-		return false
+	q.nodes = ([^]T)(nodes)[:new_size]
+	indices, indices_err := mem.resize(raw_data(q.indices), int(old_size) * size_of(MPMCQueueAtomicIdx), int(new_size) * size_of(MPMCQueueAtomicIdx), align_of(MPMCQueueAtomicIdx), a)
+	if indices_err != nil {
+		fmt.panicf("Unable to resize enqueue: %d -> %d", old_size, new_size)
 	}
-	if value != nil {
-		value^ = items^[read_index^]
-	}
-	items^[read_index^] = {}
-	read_index^ += 1
-	if read_index^ == len(items^) {
-		clear(items)
-		read_index^ = 0
-	}
+	q.indices = ([^]MPMCQueueAtomicIdx)(indices)[:new_size]
+	mpmc_internal_init_indices(q.indices, old_size, new_size)
+	q.mask = new_size - 1
 	return true
 }
 
+// queue.cpp:183-211
+mpmc_enqueue :: proc(q: ^MPMCQueue($T), data: T) -> i32 {
+	assert(q.mask != 0)
+	head_idx := sync.atomic_load_explicit(&q.head_idx, .Relaxed)
+
+	for {
+		index := head_idx & q.mask
+		node := &q.nodes[index]
+		node_idx_ptr := &q.indices[index]
+		node_idx := sync.atomic_load_explicit(node_idx_ptr, .Acquire)
+		diff := node_idx - head_idx
+
+		if diff == 0 {
+			next_head_idx := head_idx + 1
+			prev, ok := sync.atomic_compare_exchange_weak(&q.head_idx, head_idx, next_head_idx)
+			if ok {
+				node^ = data
+				sync.atomic_store_explicit(node_idx_ptr, next_head_idx, .Release)
+				return sync.atomic_add_explicit(&q.count, 1, .Release)
+			}
+			head_idx = prev
+		} else if diff < 0 {
+			if !mpmc_internal_grow(q) do return -1
+		} else {
+			head_idx = sync.atomic_load_explicit(&q.head_idx, .Relaxed)
+		}
+	}
+}
+
+// queue.cpp:213-241
+mpmc_dequeue :: proc(q: ^MPMCQueue($T), data_: ^T) -> bool {
+	if q.mask == 0 do return false
+	tail_idx := sync.atomic_load_explicit(&q.tail_idx, .Relaxed)
+
+	for {
+		node_ptr := &q.nodes[tail_idx & q.mask]
+		node_idx_ptr := &q.indices[tail_idx & q.mask]
+		node_idx := sync.atomic_load_explicit(node_idx_ptr, .Acquire)
+		diff := node_idx - (tail_idx + 1)
+
+		if diff == 0 {
+			next_tail_idx := tail_idx + 1
+			prev, ok := sync.atomic_compare_exchange_weak(&q.tail_idx, tail_idx, next_tail_idx)
+			if ok {
+				if data_ != nil do data_^ = node_ptr^
+				sync.atomic_store_explicit(node_idx_ptr, tail_idx + q.mask + 1, .Release)
+				sync.atomic_sub_explicit(&q.count, 1, .Release)
+				return true
+			}
+			tail_idx = prev
+		} else if diff < 0 {
+			return false
+		} else {
+			tail_idx = sync.atomic_load_explicit(&q.tail_idx, .Relaxed)
+		}
+	}
+}
+
+// thread_pool.cpp:426-433
 global_thread_pool: ThreadPool
+thread_pool_add_task_pool :: jobs.thread_pool_add_task_pool
+thread_pool_add_task_group :: jobs.thread_pool_add_task_group
+thread_pool_wait_pool :: jobs.thread_pool_wait_pool
+thread_pool_wait_group :: jobs.thread_pool_wait_group
+thread_pool_destroy :: jobs.thread_pool_destroy
 
 thread_pool_add_task :: proc {
 	thread_pool_add_task_pool,
@@ -908,34 +1164,8 @@ thread_pool_init :: proc(
 	worker_count: int,
 	worker_name: string,
 ) {
-	assert(worker_count >= 0)
-	mpmc_init(&pool.tasks, 16)
-}
-
-thread_pool_destroy :: proc(pool: ^ThreadPool) {
-	assert(len(pool.tasks.items) == pool.tasks.read_index)
-	mpmc_destroy(&pool.tasks)
-}
-
-thread_pool_add_task_pool :: proc(
-	pool: ^ThreadPool,
-	work: WorkerTaskProc,
-	data: rawptr,
-) -> bool {
-	assert(work != nil)
-	mpmc_enqueue(&pool.tasks, WorkerTask{do_work = work, data = data})
-	return true
-}
-
-thread_pool_add_task_group :: proc(
-	group: ^TaskGroup,
-	work: WorkerTaskProc,
-	data: rawptr,
-) -> bool {
-	assert(work != nil)
-	sync.atomic_add_explicit(&group.tasks_left, 1, .Relaxed)
-	mpmc_enqueue(&global_thread_pool.tasks, WorkerTask{work, data, group})
-	return true
+	// The driver counts the calling worker in its thread budget.
+	jobs.thread_pool_init(pool, worker_count - 1, worker_name)
 }
 
 thread_pool_add_task_global :: proc(
@@ -943,35 +1173,6 @@ thread_pool_add_task_global :: proc(
 	data: rawptr,
 ) -> bool {
 	return thread_pool_add_task_pool(&global_thread_pool, work, data)
-}
-
-thread_pool_task_done :: proc(pool: ^ThreadPool, task: WorkerTask) {
-	if task.group != nil &&
-	   sync.atomic_sub_explicit(&task.group.tasks_left, 1, .Acq_Rel) == 1 {
-		futex_broadcast(&task.group.tasks_left)
-	}
-}
-
-thread_pool_wait_pool :: proc(pool: ^ThreadPool) {
-	task: WorkerTask
-	for mpmc_dequeue(&pool.tasks, &task) {
-		task.do_work(task.data)
-		thread_pool_task_done(pool, task)
-	}
-}
-
-thread_pool_wait_group :: proc(group: ^TaskGroup) {
-	pool := &global_thread_pool
-	for sync.atomic_load_explicit(&group.tasks_left, .Acquire) != 0 {
-		task: WorkerTask
-		// Waiting on the currently running task's own group would deadlock.
-		assert(
-			mpmc_dequeue(&pool.tasks, &task),
-			"task group cannot complete on the checker thread",
-		)
-		task.do_work(task.data)
-		thread_pool_task_done(pool, task)
-	}
 }
 
 thread_pool_wait_global :: proc() {
