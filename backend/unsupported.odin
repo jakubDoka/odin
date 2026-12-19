@@ -3,6 +3,8 @@ package backend
 import "../checker"
 import "core:fmt"
 import "core:strings"
+import "core:slice"
+import "core:sync"
 
 lbUnsupportedFeature :: enum {
 	Objective_C,
@@ -60,6 +62,14 @@ lbUnsupportedDiagnostic :: struct {
 }
 
 lb_report_unsupported :: proc(m: ^lbModule) -> bool {
+	if m.backend_pool.threads > 1 {
+		slice.sort_by(m.unsupported_diagnostics[:], proc(a, b: lbUnsupportedDiagnostic) -> bool {
+			if a.pos.file_id != b.pos.file_id do return a.pos.file_id < b.pos.file_id
+			if a.pos.offset != b.pos.offset do return a.pos.offset < b.pos.offset
+			if a.feature != b.feature do return a.feature < b.feature
+			return a.detail < b.detail
+		})
+	}
 	strict := m.gen != nil && m.gen.unsupported_error
 	severity := "error" if strict else "warning"
 	suffix := "" if strict else "; replaced with a trap"
@@ -108,6 +118,8 @@ lb_record_unsupported :: proc(
 	diagnostic: lbUnsupportedDiagnostic,
 ) {
 	assert(m != nil)
+	sync.mutex_lock(&m.unsupported_mutex)
+	defer sync.mutex_unlock(&m.unsupported_mutex)
 	if m.unsupported_seen == nil {
 		m.unsupported_seen = make(
 			map[lbUnsupportedDiagnostic]struct{},

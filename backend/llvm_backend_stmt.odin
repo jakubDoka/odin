@@ -206,6 +206,9 @@ lb_build_constant_value_decl :: proc(
 				lb_build_nested_proc(p, pl, e)
 			}
 		} else {
+			m := p.module
+			lb_lock_symbols(m)
+			defer lb_unlock_symbols(m)
 
 			// FFI - Foreign function interace
 			original_name := e.token.string
@@ -219,21 +222,20 @@ lb_build_constant_value_decl :: proc(
 				name = e.Procedure.link_name
 			}
 
-			prev_value := checker.string_map_get(&p.module.members, name)
-			if prev_value != nil {
+			if prev_value, found := lb_lookup_member(m, name); found {
 				// NOTE(bill): Don't do mutliple declarations in the IR
-				lb_add_entity_symbol(p.module, e, prev_value^)
+				lb_add_entity_symbol(m, e, prev_value)
 				continue
 			}
 
-			e.Procedure.link_name = name
+			if e.Procedure.link_name == "" do e.Procedure.link_name = name
 
 			nested_proc := lb_create_procedure(p.module, e)
 			value := nested_proc.value
 
-			append(&p.module.procedures_to_generate, nested_proc)
+			lb_enqueue_procedure(m, nested_proc)
 			append(&p.children, nested_proc)
-			checker.string_map_set(&p.module.members, name, value)
+			lb_add_member(m, name, value)
 		}
 	}
 }
@@ -3374,7 +3376,9 @@ lb_build_static_variables :: proc(p: ^lbProcedure, vd: ^checker.AstValueDecl) {
 		assert(!checker.is_blank_ident(ident))
 		e := checker.entity_of_node(ident)
 		assert(e.flags & checker.EntityFlag_Static != 0)
-		if checker.map_get(&m.values, e) != nil {
+		lb_lock_symbols(m)
+		defer lb_unlock_symbols(m)
+		if _, found := lb_lookup_entity_symbol(m, e); found {
 			continue
 		}
 

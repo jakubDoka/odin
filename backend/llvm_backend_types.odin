@@ -3,6 +3,7 @@ package backend
 import ck "../checker"
 import "../vendored/odin-son/bac"
 import "base:runtime"
+import "core:sync"
 
 lbAddrKind :: enum i32 {
 	lbAddr_Default,
@@ -101,6 +102,14 @@ lbModule :: struct {
 	allocator:                             runtime.Allocator,
 	unsupported_diagnostics:               [dynamic]lbUnsupportedDiagnostic,
 	unsupported_seen:                      map[lbUnsupportedDiagnostic]struct{},
+	unsupported_mutex:                     sync.Mutex,
+
+	// Upstream values_mutex protects the entity and name maps.
+	values_mutex:                          sync.RW_Mutex,
+	// Single-module parallel lowering also needs atomic symbol creation and ELF access.
+	symbols_mutex:                         sync.Recursive_Mutex,
+	generated_procedures_mutex:            sync.Mutex,
+	prelude_done:                          bool,
 
 	// This is Set if this module defines type info entries
 	type_info_members:                     ^lbTypeInfoMembers,
@@ -117,7 +126,6 @@ lbModule :: struct {
 	global_procedures_to_create:           [dynamic]^ck.Entity,
 	global_variables:                      [dynamic]^lbGlobalVariable,
 	generated_procedures:                  [dynamic]^lbProcedure,
-	curr_procedure:                        ^lbProcedure,
 	map_cell_info_map:                     ck.PtrMap(u64, lbSymbol), // address of runtime.Map_Cell_Info
 	soa_field_sizes_map:                   ck.PtrMap(u64, lbSymbol), // address of the table from intrinsics.type_soa_field_sizes
 	map_info_map:                          ck.PtrMap(u64, lbSymbol), // address of runtime.Map_Info
@@ -127,7 +135,6 @@ lbModule :: struct {
 	abi_opt_flags:                         bac.Opt_Flags,
 	abi_regalloc_mode:                     bac.Regalloc_Mode,
 	backend_pool:                          ^lbBackendPool,
-	body_results:                          [dynamic]^lbBodyResultBlock,
 	dev_only_lowered:                      int,
 	elf_data:                              [dynamic]Elf_Data,
 }
@@ -143,6 +150,7 @@ lbGenerator :: struct {
 	global_init_procedures: [dynamic]^lbProcedure,
 	foreign_libraries:      [dynamic]^ck.Entity,
 	foreign_libraries_set:  ck.PtrSet(^ck.Entity),
+	foreign_mutex:          sync.Mutex,
 }
 
 lbBlockMetadata :: struct {
@@ -244,6 +252,7 @@ lbProcedureMetadata :: struct {
 	abi_function_type:                ^lbFunctionType,
 	value:                            lbSymbol,
 	is_done:                          bool,
+	worklist_queued:                  bool, // Protected by symbols_mutex during discovery.
 	return_ptr:                       lbAddr,
 	sret_rvo_entity:                  ^ck.Entity, // Local aliases of `return_ptr`
 	defer_stmts:                      [dynamic]lbDefer,

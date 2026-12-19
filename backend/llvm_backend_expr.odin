@@ -3719,17 +3719,17 @@ lb_get_soa_split_using_variable :: proc(
 
 	addr: lbAddr
 	pv := checker.map_get(&p.values, parent)
-	symbol := checker.map_get(&p.module.values, parent)
+	symbol, has_symbol := lb_lookup_entity_symbol(p.module, parent)
 	if pv == nil &&
-	   symbol == nil &&
+	   !has_symbol &&
 	   parent.flags & checker.EntityFlag_SoaPtrField != 0 {
 		addr = lb_get_soa_variable_addr(p, parent)
 	} else {
 		ptr: lbValue
 		if pv != nil {
 			ptr = pv^
-		} else if symbol != nil {
-			ptr = lb_emit_symbol_value(p, symbol^)
+		} else if has_symbol {
+			ptr = lb_emit_symbol_value(p, symbol)
 		} else {
 			ptr = lb_build_addr_ptr(p, e.using_expr)
 		}
@@ -3756,13 +3756,13 @@ lb_get_using_variable :: proc(p: ^lbProcedure, e: ^checker.Entity) -> lbValue {
 	sel := checker.lookup_field(parent.type, interned, false)
 	assert(sel.entity != nil)
 	pv := checker.map_get(&p.values, parent)
-	symbol := checker.map_get(&p.module.values, parent)
+	symbol, has_symbol := lb_lookup_entity_symbol(p.module, parent)
 
 	v: lbValue
 
 	is_soa := false
 	if pv == nil &&
-	   symbol == nil &&
+	   !has_symbol &&
 	   parent.flags & checker.EntityFlag_SoaPtrField != 0 {
 		is_soa = true
 		// NOTE(bill): using SOA value (probably from for-in statement)
@@ -3774,8 +3774,8 @@ lb_get_using_variable :: proc(p: ^lbProcedure, e: ^checker.Entity) -> lbValue {
 		)
 	} else if pv != nil {
 		v = pv^
-	} else if symbol != nil {
-		v = lb_emit_symbol_value(p, symbol^)
+	} else if has_symbol {
+		v = lb_emit_symbol_value(p, symbol)
 	} else {
 		assert(e.using_expr != nil, e.token.string)
 		v = lb_build_addr_ptr(p, e.using_expr)
@@ -3828,8 +3828,8 @@ lb_build_addr_from_entity :: proc(
 	found := checker.map_get(&p.values, e)
 	if found != nil {
 		v = found^
-	} else if symbol := checker.map_get(&p.module.values, e); symbol != nil {
-		v = lb_emit_symbol_value(p, symbol^)
+	} else if symbol, has_symbol := lb_lookup_entity_symbol(p.module, e); has_symbol {
+		v = lb_emit_symbol_value(p, symbol)
 	} else if e.kind == checker.Entity_Variable &&
 	   e.flags & checker.EntityFlag_Using != 0 {
 		if checker.is_soa_split_using_variable(e) {

@@ -643,7 +643,7 @@ lb_abi_call :: proc(
 	   bac.get_node(&p.ir, callee.node).itype == .Proc_Addr {
 		extra.cid = symbol.idx
 		extra.imported =
-			p.module != nil && p.module.elf_procs[symbol.idx].binding == .Undefined
+			p.module != nil && lb_proc_binding(p.module, symbol.idx) == .Undefined
 		regs[2] = bac.find_or_create_node(&p.ir, .Sym)
 		if p.abi_body != nil && .Inline in p.module.abi_opt_flags &&
 		   inlining != checker.ProcInlining_none {
@@ -811,6 +811,7 @@ lbAbiBodyStorage :: struct {
 	meta:         arna.Allocator,
 	temps:        arna.Temps,
 	inline_hints: map[u32]checker.ProcInlining,
+	discovered:   [dynamic]^lbProcedure,
 	task:         lbBodyTask,
 }
 
@@ -848,13 +849,15 @@ lb_abi_reset_body_storage :: proc(body: ^lbAbiBodyStorage) {
 
 lb_abi_open_body :: proc(p: ^lbProcedure) {
 	assert(p.abi_body == nil && !p.is_foreign && !p.is_done)
+	assert(lb_symbols_depth == 0)
 	m := p.module
 	body := lb_backend_take_body(m.backend_pool)
 	body.saved = p^
 	p.abi_body = body
 	p.allocator = arna.allocator(&body.meta)
-	p.abi_parent = m.curr_procedure
-	m.curr_procedure = p
+	body.discovered.allocator = p.allocator
+	p.abi_parent = lb_curr_procedure
+	lb_curr_procedure = p
 	p.defer_stmts.allocator = p.allocator
 	p.branch_blocks.allocator = p.allocator
 	p.context_stack.allocator = p.allocator
@@ -867,11 +870,11 @@ lb_abi_open_body :: proc(p: ^lbProcedure) {
 lb_abi_close_body :: proc(p: ^lbProcedure) {
 	m := p.module
 	body := p.abi_body
-	assert(body != nil && m.curr_procedure == p)
+	assert(body != nil && lb_curr_procedure == p)
 	lb_seal_procedure(p, m.abi_opt_flags)
 	pool := m.backend_pool
 	id := p.value.id
-	parallel := len(pool.workers) != 0
+	parallel := pool.threads > 1 && m.prelude_done
 	body.task = {
 		ir = p.ir,
 		params = p.params,
@@ -882,39 +885,64 @@ lb_abi_close_body :: proc(p: ^lbProcedure) {
 	}
 	local_result: lbBodyResult
 	result := &local_result
-	if parallel {
-		block_size := len(lbBodyResultBlock{})
-		block := int(id) / block_size
-		if block >= len(m.body_results) do resize(&m.body_results, block + 1)
-		if m.body_results[block] == nil do m.body_results[block] = new(lbBodyResultBlock, m.allocator)
-		body.task.result = &m.body_results[block][int(id) % block_size]
-		result = body.task.result
-		assert(!result.present)
-		result.present = true
-	}
 	if body.task.save_stencil {
-		assert(m.elf_procs[id].binding != .Undefined)
+		binding := lb_proc_binding(m, id)
+		assert(binding != .Undefined)
 		result.saved = lb_inline_proc_metadata(p)
 	}
 
-	if !parallel {
-		begin: time.Tick
-		if pool.profile do begin = time.tick_now()
-		lb_body_task_run(body, result, m.allocator, &pool.emission)
-		if body.task.save_stencil do resize(&m.inline_procs, len(m.elf_procs))
-		lb_body_result_commit(result, m, id)
-		if pool.profile do pool.timing.serial_tail += time.tick_since(begin)
+	if parallel {
+		lb_curr_procedure = p.abi_parent
+		lb_abi_restore_body(p, &body.saved)
+		p.is_done = true
+		lb_worklist_publish(&pool.worklist, p, body.discovered[:])
 	}
 
-	m.curr_procedure = p.abi_parent
-	body.saved.children = p.children
-	body.saved.is_done = true
-	p^ = body.saved
+	emission := &lb_backend_worker.emission if lb_backend_worker != nil else &pool.emission
+	begin: time.Tick
+	if pool.profile && !parallel do begin = time.tick_now()
+	lb_body_task_run(body, result, m.allocator, emission)
+	lb_lock_symbols(m)
+	if body.task.save_stencil do resize(&m.inline_procs, len(m.elf_procs))
+	lb_body_result_commit(result, m, id)
+	lb_unlock_symbols(m)
 	if !parallel {
-		lb_backend_release_body(pool, body)
-	} else {
-		lb_backend_submit(pool, body, m.allocator)
+		if pool.profile do pool.timing.serial_tail += time.tick_since(begin)
+		lb_curr_procedure = p.abi_parent
+		lb_abi_restore_body(p, &body.saved)
+		p.is_done = true
 	}
+	lb_backend_release_body(pool, body)
+}
+
+lb_abi_restore_body :: proc(p, saved: ^lbProcedure) {
+	// Restore lowering state without rewriting the published symbol or procedure metadata.
+	p.ir = saved.ir
+	p.allocator = saved.allocator
+	p.entry, p.current, p.exit = saved.entry, saved.current, saved.exit
+	p.result, p.root_mem = saved.result, saved.root_mem
+	p.retained = saved.retained
+	p.load_addresses, p.address_info = saved.load_addresses, saved.address_info
+	p.compound_locals = saved.compound_locals
+	p.params, p.finished = saved.params, saved.finished
+	p.abi_body, p.abi_parent = saved.abi_body, saved.abi_parent
+	p.abi_results, p.abi_context = saved.abi_results, saved.abi_context
+	p.call_count, p.call_stack, p.state_flags = saved.call_count, saved.call_stack, saved.state_flags
+	p.return_ptr, p.sret_rvo_entity = saved.return_ptr, saved.sret_rvo_entity
+	p.defer_stmts, p.blocks, p.branch_blocks = saved.defer_stmts, saved.blocks, saved.branch_blocks
+	p.curr_scope, p.scope_index, p.target_list = saved.curr_scope, saved.scope_index, saved.target_list
+	p.values, p.soa_values, p.direct_parameters = saved.values, saved.soa_values, saved.direct_parameters
+	p.in_multi_assignment = saved.in_multi_assignment
+	p.multi_assign_copy_slots = saved.multi_assign_copy_slots
+	p.raw_input_parameters = saved.raw_input_parameters
+	p.global_generated_index = saved.global_generated_index
+	p.branch_location_pos = saved.branch_location_pos
+	p.variadic_reuses = saved.variadic_reuses
+	p.variadic_reuse_base_array_ptr = saved.variadic_reuse_base_array_ptr
+	p.curr_stmt, p.curr_expr = saved.curr_stmt, saved.curr_expr
+	p.scope_stack, p.context_stack = saved.scope_stack, saved.context_stack
+	p.selector_values, p.selector_addr = saved.selector_values, saved.selector_addr
+	p.tuple_fix_map, p.range_snapshot_bases = saved.tuple_fix_map, saved.range_snapshot_bases
 }
 
 lbBodyTask :: struct {
@@ -924,16 +952,12 @@ lbBodyTask :: struct {
 	ccid:         u32,
 	mode:         bac.Regalloc_Mode,
 	save_stencil: bool,
-	result:       ^lbBodyResult,
 }
 
 lbBodyResult :: struct {
-	present: bool,
 	saved:   lbInlineProc,
 	out:     bac.Codegen_Output,
 }
-
-lbBodyResultBlock :: [256]lbBodyResult
 
 lb_body_task_run :: proc(
 	body: ^lbAbiBodyStorage,

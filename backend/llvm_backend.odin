@@ -7,6 +7,7 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 import jobs "../pool"
+import "core:sync"
 import "core:time"
 
 // Source: Odin/src/llvm_backend.cpp at 709b1cf51.
@@ -16,6 +17,8 @@ lb_add_foreign_library_path :: proc(m: ^lbModule, e: ^checker.Entity) {
 	if e == nil {return}
 	assert(e.kind == checker.Entity_LibraryName)
 	assert(e.flags & checker.EntityFlag_Used != 0)
+	sync.mutex_lock(&m.gen.foreign_mutex)
+	defer sync.mutex_unlock(&m.gen.foreign_mutex)
 	if !checker.ptr_set_update(&m.gen.foreign_libraries_set, e) {
 		append(&m.gen.foreign_libraries, e)
 	}
@@ -115,8 +118,7 @@ lb_equal_proc_generate_body :: proc(m: ^lbModule, p: ^lbProcedure) {
 
 	lb_begin_procedure_body(p)
 
-	assert(p.value.kind == .Proc)
-	m.elf_procs[p.value.id].binding = .Local
+	lb_set_proc_local(p)
 	// lb_add_attribute_to_proc(m, p->value, "readonly");
 
 	lhs := lb_emit_conv(p, p.raw_input_parameters[0], pt)
@@ -252,6 +254,8 @@ lb_equal_proc_for_type :: proc(m: ^lbModule, type: ^Type) -> lbSymbol {
 	assert(checker.is_type_comparable(type))
 
 	proc_name := lb_internal_gen_name_from_type("__$equal", type)
+	lb_lock_symbols(m)
+	defer lb_unlock_symbols(m)
 	if found := checker.string_map_get(&m.gen_procs, proc_name); found != nil {
 		assert(found^ != nil)
 		return found^.value
@@ -263,7 +267,7 @@ lb_equal_proc_for_type :: proc(m: ^lbModule, type: ^Type) -> lbSymbol {
 	p.generate_body = lb_equal_proc_generate_body
 
 	// p->generate_body(m, p);
-	append(&m.procedures_to_generate, p)
+	lb_enqueue_procedure(m, p)
 	return p.value
 }
 
@@ -298,14 +302,8 @@ lb_hasher_proc_for_type :: proc(m: ^lbModule, type: ^Type) -> lbSymbol {
 	pt := checker.alloc_type_pointer(type)
 
 	proc_name := lb_internal_gen_name_from_type("__$hasher", type)
-	found := checker.string_map_get(&m.gen_procs, proc_name)
-	if found != nil {
-		assert(found^ != nil)
-		return found^.value
-	}
-
-	p := lb_create_dummy_procedure(m, proc_name, checker.t_hasher_proc)
-	checker.string_map_set(&m.gen_procs, proc_name, p)
+	p, created := lb_get_or_create_eager_helper(m, proc_name, checker.t_hasher_proc)
+	if !created do return p.value
 	lb_begin_procedure_body(p)
 	defer lb_end_procedure_body(p)
 
@@ -559,7 +557,27 @@ lb_hasher_proc_for_type :: proc(m: ^lbModule, type: ^Type) -> lbSymbol {
 
 lb_set_proc_local :: proc(p: ^lbProcedure) {
 	assert(p.value.kind == .Proc)
+	lb_lock_symbols(p.module)
+	defer lb_unlock_symbols(p.module)
 	p.module.elf_procs[p.value.id].binding = .Local
+}
+
+lb_proc_binding :: proc(m: ^lbModule, id: u32) -> Elf_Binding {
+	lb_lock_symbols(m)
+	defer lb_unlock_symbols(m)
+	return m.elf_procs[id].binding
+}
+
+lb_get_or_create_eager_helper :: proc(m: ^lbModule, name: string, type: ^Type) -> (^lbProcedure, bool) {
+	lb_lock_symbols(m)
+	defer lb_unlock_symbols(m)
+	if found := checker.string_map_get(&m.gen_procs, name); found != nil {
+		assert(found^ != nil)
+		return found^, false
+	}
+	p := lb_create_dummy_procedure(m, name, type)
+	checker.string_map_set(&m.gen_procs, name, p)
+	return p, true
 }
 
 // 712–717. B4: map storage pointers and capacity mask.
@@ -623,14 +641,8 @@ lb_map_get_proc_for_type :: proc(m: ^lbModule, type: ^Type) -> lbSymbol {
 	assert(type.kind == checker.Type_Map)
 
 	proc_name := lb_internal_gen_name_from_type("__$map_get", type)
-	found := checker.string_map_get(&m.gen_procs, proc_name)
-	if found != nil {
-		assert(found^ != nil)
-		return found^.value
-	}
-
-	p := lb_create_dummy_procedure(m, proc_name, checker.t_map_get_proc)
-	checker.string_map_set(&m.gen_procs, proc_name, p)
+	p, created := lb_get_or_create_eager_helper(m, proc_name, checker.t_map_get_proc)
+	if !created do return p.value
 
 	p.internal_gen_type = type
 
@@ -809,14 +821,8 @@ lb_map_set_proc_for_type :: proc(m: ^lbModule, type: ^Type) -> lbSymbol {
 	assert(type.kind == checker.Type_Map)
 
 	proc_name := lb_internal_gen_name_from_type("__$map_set", type)
-	found := checker.string_map_get(&m.gen_procs, proc_name)
-	if found != nil {
-		assert(found^ != nil)
-		return found^.value
-	}
-
-	p := lb_create_dummy_procedure(m, proc_name, checker.t_map_set_proc)
-	checker.string_map_set(&m.gen_procs, proc_name, p)
+	p, created := lb_get_or_create_eager_helper(m, proc_name, checker.t_map_set_proc)
+	if !created do return p.value
 	lb_begin_procedure_body(p)
 	defer lb_end_procedure_body(p)
 
@@ -1267,6 +1273,8 @@ lb_map_set_proc_for_type :: proc(m: ^lbModule, type: ^Type) -> lbSymbol {
 lb_gen_soa_field_sizes_ptr :: proc(m: ^lbModule, type: ^Type) -> lbValue {
 	context.allocator = m.allocator
 	hash := checker.type_hash_canonical_type(type)
+	lb_lock_symbols(m)
+	defer lb_unlock_symbols(m)
 	symbol := checker.map_get(&m.soa_field_sizes_map, hash)
 	if symbol != nil do return lb_static_symbol(m, checker.alloc_type_pointer(symbol.type), symbol^)
 	soa := checker.base_type(type)
@@ -1295,6 +1303,8 @@ lb_gen_map_cell_info_ptr :: proc(m: ^lbModule, type: ^Type) -> lbValue {
 	hash := checker.type_hash_canonical_type(type)
 	cell_type := checker.t_map_cell_info
 	ptr_type := checker.alloc_type_pointer(cell_type)
+	lb_lock_symbols(m)
+	defer lb_unlock_symbols(m)
 	if symbol := checker.map_get(&m.map_cell_info_map, hash); symbol != nil do return lb_static_symbol(m, ptr_type, symbol^)
 
 	size, count: i64
@@ -1326,7 +1336,12 @@ lb_gen_map_info_ptr :: proc(m: ^lbModule, map_type: ^Type) -> lbSymbol {
 	map_type := checker.base_type(map_type)
 	assert(map_type.kind == .Type_Map)
 	hash := checker.type_hash_canonical_type(map_type)
-	if symbol := checker.map_get(&m.map_info_map, hash); symbol != nil do return symbol^
+	lb_lock_symbols(m)
+	if symbol := checker.map_get(&m.map_info_map, hash); symbol != nil {
+		result := symbol^
+		lb_unlock_symbols(m)
+		return result
+	}
 
 	type := checker.t_map_info
 	result := lb_data_declare(
@@ -1334,8 +1349,9 @@ lb_gen_map_info_ptr :: proc(m: ^lbModule, map_type: ^Type) -> lbSymbol {
 		type,
 		lb_internal_gen_name_from_type("ggv$map_info", map_type),
 	)
-	// Procedure generation can request this map's metadata again.
+	// Publish the symbol before lowering the hasher, which can request it again.
 	checker.map_set(&m.map_info_map, hash, result)
+	lb_unlock_symbols(m)
 
 	key_cell := lb_gen_map_cell_info_ptr(m, map_type.Map.key)
 	value_cell := lb_gen_map_cell_info_ptr(m, map_type.Map.value)
@@ -1589,13 +1605,13 @@ lb_create_global_variable :: proc(m: ^lbModule, var: ^lbGlobalVariable) {
 	} else if is_export {
 		binding = .Global
 	}
-	if existing := checker.string_map_get(&m.members, name); existing != nil {
+	if existing, found := lb_lookup_member(m, name); found {
 		assert(
 			existing.kind == .Data &&
 			m.elf_data[existing.id].binding == .Undefined &&
 			is_foreign,
 		)
-		var.var = existing^
+		var.var = existing
 		var.var.type = e.type
 	} else {
 		var.var = lb_data_declare(m, e.type, name, binding)
@@ -1603,7 +1619,7 @@ lb_create_global_variable :: proc(m: ^lbModule, var: ^lbGlobalVariable) {
 			item := &m.elf_data[var.var.id]
 			item.align = max(item.align, int(e.Variable.custom_align))
 		}
-		checker.string_map_set(&m.members, name, var.var)
+		lb_add_member(m, name, var.var)
 	}
 	lb_add_entity_symbol(m, e, var.var)
 }
@@ -1655,6 +1671,7 @@ lb_add_global_variable_to_initialize :: proc(
 	m: ^lbModule,
 	var: ^lbGlobalVariable,
 ) {
+	assert(!m.prelude_done)
 	gen := m.gen
 	p: ^lbProcedure
 	if len(gen.global_init_procedures) != 0 {
@@ -1677,7 +1694,7 @@ lb_add_global_variable_to_initialize :: proc(
 
 		context.allocator = m.allocator
 		checker.string_map_set(&m.gen_procs, p.name, p)
-		append(&m.procedures_to_generate, p)
+		lb_enqueue_procedure(m, p)
 		append(&gen.global_init_procedures, p)
 	}
 	append(&p.global_variables, var)
@@ -1854,7 +1871,7 @@ lb_generate_queued_procedures_worker_proc :: proc(data: rawptr) -> int {
 			}
 		}
 		if dev_only_procs && lowered != 0 {
-			// The coordinator reports and exits once the workers have drained the queue.
+			// The coordinator reports and exits without writing an object.
 			m.dev_only_lowered = lowered
 			clear(&m.procedures_to_generate)
 			return 0
@@ -2067,6 +2084,8 @@ lb_generate_procedure :: proc(m: ^lbModule, p: ^lbProcedure) {
 		p.generate_body(m, p)
 	}
 	p.is_done = true
+	sync.mutex_lock(&m.generated_procedures_mutex)
+	defer sync.mutex_unlock(&m.generated_procedures_mutex)
 	append(&m.generated_procedures, p)
 }
 
@@ -2076,17 +2095,20 @@ lb_generate_code :: proc(gen: ^lbGenerator) -> bool {
 	pool := m.backend_pool
 	begin: time.Tick
 	if pool.profile do begin = time.tick_now()
-	jobs.run(pool.threads, lower_and_optimize, gen)
+	jobs.serial(pool.threads, prelude, gen)
+	if pool.threads > 1 {
+		if pool.profile do pool.work_begin = time.tick_now()
+		jobs.run(pool.threads, lb_backend_run_worklist, m)
+		if pool.profile do pool.timing.lowering = time.tick_since(pool.work_begin)
+		m.dev_only_lowered = pool.worklist.first_done
+		assert(pool.worklist.only_first || len(pool.worklist.awaiting_parent) == 0)
+	} else if pool.profile {
+		pool.timing.lowering = time.tick_since(begin)
+	}
 	if m.dev_only_lowered != 0 {
 		fmt.eprintfln("odinc2: lowered %d matching procedures; no object written", m.dev_only_lowered)
 		os.exit(0)
 	}
-	if pool.profile {
-		pool.timing.tail_join = time.tick_since(begin) - pool.timing.lowering
-		begin = time.tick_now()
-	}
-	jobs.serial(pool.threads, commit_results, m)
-	if pool.profile do pool.timing.commit = time.tick_since(begin)
 	if .Inline in m.abi_opt_flags do lb_inline_and_optimize(m)
 	report := lbReport{gen = gen}
 	jobs.serial(pool.threads, report_unsupported, &report)
@@ -2098,55 +2120,41 @@ lb_generate_code :: proc(gen: ^lbGenerator) -> bool {
 		report.ok = lb_report_unsupported(&report.gen.default_module)
 	}
 
-	lower_and_optimize :: proc(index: int, data: rawptr) {
+	prelude :: proc(_: int, data: rawptr) {
 		gen := (^lbGenerator)(data)
 		m := &gen.default_module
 		pool := m.backend_pool
-		if index == 0 {
-			begin: time.Tick
-			if pool.profile do begin = time.tick_now()
-			lb_register_module_globals(m)
-			lb_create_global_procedures_and_types(gen, gen.info, false)
+		if len(pool.workers) != 0 do lb_backend_worker = &pool.workers[0]
+		begin: time.Tick
+		if pool.profile do begin = time.tick_now()
+		lb_register_module_globals(m)
+		lb_create_global_procedures_and_types(gen, gen.info, false)
 
-			// Add type info data
-			// GB_ASSERT_MSG(info->minimum_dependency_type_info_index_map.count == info->type_info_types.count, "%tu vs %tu", info->minimum_dependency_type_info_index_map.count, info->type_info_types.count);
-			// isize max_type_info_count = info->minimum_dependency_type_info_index_map.count+1;
-			// IMPORTANT NOTE(bill): As LLVM does not have a union type, an array of unions cannot be initialized
-			// at compile time without cheating in some way. This means to emulate an array of unions is to use
-			// a giant packed struct of "corrected" data types.
-			// Type info member buffer
-			// NOTE(bill): Removes need for heap allocation by making it global memory
-			// for each module which defines type info entries
-			// bit_sizes and bit_offsets
-			// `lb_setup_type_info_data` sets its initializer
-			lb_initialize_module_data(m)
+		// Add type info data
+		// GB_ASSERT_MSG(info->minimum_dependency_type_info_index_map.count == info->type_info_types.count, "%tu vs %tu", info->minimum_dependency_type_info_index_map.count, info->type_info_types.count);
+		// isize max_type_info_count = info->minimum_dependency_type_info_index_map.count+1;
+		// IMPORTANT NOTE(bill): As LLVM does not have a union type, an array of unions cannot be initialized
+		// at compile time without cheating in some way. This means to emulate an array of unions is to use
+		// a giant packed struct of "corrected" data types.
+		// Type info member buffer
+		// NOTE(bill): Removes need for heap allocation by making it global memory
+		// for each module which defines type info entries
+		// bit_sizes and bit_offsets
+		// `lb_setup_type_info_data` sets its initializer
+		lb_initialize_module_data(m)
 
-			if !checker.build_context.no_entry_point {
-				gen.startup_runtime = lb_create_startup_runtime(m)
-				gen.cleanup_runtime = lb_create_cleanup_runtime(m)
-				lb_create_main_procedure(m, gen.startup_runtime, gen.cleanup_runtime)
-			}
-			lb_generate_procedures(gen, false)
-			if pool.profile do pool.timing.lowering = time.tick_since(begin)
-			lb_backend_close(pool)
+		if !checker.build_context.no_entry_point {
+			gen.startup_runtime = lb_create_startup_runtime(m)
+			gen.cleanup_runtime = lb_create_cleanup_runtime(m)
+			lb_create_main_procedure(m, gen.startup_runtime, gen.cleanup_runtime)
 		}
-		if len(pool.workers) == 0 do return
-		worker := &pool.workers[index]
-		context.allocator, context.temp_allocator = lb_backend_worker_allocators(worker)
-		lb_backend_run_queue(worker, pool)
-	}
-
-	commit_results :: proc(_: int, data: rawptr) {
-		m := (^lbModule)(data)
-		if len(m.backend_pool.workers) == 0 do return
-		if .Inline in m.abi_opt_flags do resize(&m.inline_procs, len(m.elf_procs))
-		for block, index in m.body_results {
-			if block == nil do continue
-			for &result, offset in block^ {
-				if !result.present do continue
-				id := u32(index * len(block^) + offset)
-				lb_body_result_commit(&result, m, id)
-			}
+		m.prelude_done = true
+		if pool.threads == 1 {
+			if pool.profile do pool.timing.prelude = time.tick_since(begin)
+			lb_generate_procedures(gen, false)
+		} else {
+			lb_worklist_init(m)
+			if pool.profile do pool.timing.prelude = time.tick_since(begin)
 		}
 	}
 }

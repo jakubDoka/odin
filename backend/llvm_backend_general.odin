@@ -4,6 +4,7 @@ import "../checker"
 import "base:builtin"
 import "core:fmt"
 import "core:strings"
+import "core:sync"
 
 // Odin/src/llvm_backend_general.cpp:412-598
 lb_init_generator :: proc(gen: ^lbGenerator, c: ^checker.Checker) -> bool {
@@ -29,9 +30,9 @@ lb_init_generator :: proc(gen: ^lbGenerator, c: ^checker.Checker) -> bool {
 
 // Odin/src/llvm_backend_general.cpp:602-605
 lb_global_type_info_data_ptr :: proc(p: ^lbProcedure) -> lbValue {
-	symbol := checker.string_map_get(&p.module.members, LB_TYPE_INFO_DATA_NAME)
-	assert(symbol != nil)
-	return lb_emit_symbol_value(p, symbol^)
+	symbol, found := lb_lookup_member(p.module, LB_TYPE_INFO_DATA_NAME)
+	assert(found)
+	return lb_emit_symbol_value(p, symbol)
 }
 
 // Odin/src/llvm_backend_general.cpp:608-614
@@ -1710,6 +1711,8 @@ lb_enclosing_proc_decl :: proc(decl: ^checker.DeclInfo) -> ^checker.DeclInfo {
 
 // Odin/src/llvm_backend_general.cpp:2726-2783
 lb_local_proc_name :: proc(m: ^lbModule, decl: ^checker.DeclInfo) -> string {
+	lb_lock_symbols(m)
+	defer lb_unlock_symbols(m)
 	if cached := decl.proc_.local_proc_name; cached != nil {
 		return cached^
 	}
@@ -1812,7 +1815,7 @@ lb_get_entity_name :: proc(m: ^lbModule, e: ^checker.Entity) -> string {
 			return e.Procedure.link_name
 		}
 	}
-	if cached := e.ir_mangled_name; cached != nil {
+	if cached := sync.atomic_load(&e.ir_mangled_name); cached != nil {
 		return cached^
 	}
 	if e.pkg == nil {
@@ -1821,19 +1824,29 @@ lb_get_entity_name :: proc(m: ^lbModule, e: ^checker.Entity) -> string {
 
 	// NOTE: with `-use-separate-modules`, modules are generated in parallel and may name the same entity at the same time,
 	// so publish the whole name at once, and leave `link_name` alone as other threads read it whilst canonicalizing names
-	e.ir_mangled_name = new(string, m.allocator)
-	e.ir_mangled_name^ = strings.to_string(
+	name := new(string, m.allocator)
+	name^ = strings.to_string(
 		checker.string_canonical_entity_name(m.allocator, e),
 	)
-	return e.ir_mangled_name^
+	sync.atomic_store(&e.ir_mangled_name, name)
+	return name^
 }
 
 // Odin/src/llvm_backend_general.cpp:3779-3785
 lb_add_entity_symbol :: proc(m: ^lbModule, e: ^checker.Entity, val: lbSymbol) {
 	if e != nil {
 		context.allocator = m.allocator
+		sync.rw_mutex_lock(&m.values_mutex)
+		defer sync.rw_mutex_unlock(&m.values_mutex)
 		checker.map_set(&m.values, e, val)
 	}
+}
+
+lb_lookup_entity_symbol :: proc(m: ^lbModule, e: ^checker.Entity) -> (lbSymbol, bool) {
+	sync.rw_mutex_shared_lock(&m.values_mutex)
+	defer sync.rw_mutex_shared_unlock(&m.values_mutex)
+	if found := checker.map_get(&m.values, e); found != nil do return found^, true
+	return {}, false
 }
 
 lb_find_symbol_from_entity :: proc(
@@ -1842,10 +1855,15 @@ lb_find_symbol_from_entity :: proc(
 ) -> lbSymbol {
 	e := checker.strip_entity_wrapping(e)
 	assert(e != nil)
-	if found := checker.map_get(&m.values, e); found != nil {
-		return found^
+	if found, ok := lb_lookup_entity_symbol(m, e); ok {
+		return found
 	}
 	if e.kind == checker.Entity_Procedure {
+		lb_lock_symbols(m)
+		defer lb_unlock_symbols(m)
+		if found, ok := lb_lookup_entity_symbol(m, e); ok {
+			return found
+		}
 		use_libgcc := false
 		if e.pkg == m.info.runtime_package {
 			// The runtime versions reach the amd64 udivmod128 assembly template.
@@ -1860,7 +1878,7 @@ lb_find_symbol_from_entity :: proc(
 			return {}
 		}
 		lb_add_entity_symbol(m, e, p.value)
-		append(&m.procedures_to_generate, p)
+		lb_enqueue_procedure(m, p)
 		return p.value
 	}
 
@@ -1886,13 +1904,31 @@ lb_add_entity_local :: proc(
 // Odin/src/llvm_backend_general.cpp:3786-3792
 lb_add_member :: proc(m: ^lbModule, name: string, val: lbSymbol) {
 	if name != "" {
+		sync.rw_mutex_lock(&m.values_mutex)
+		defer sync.rw_mutex_unlock(&m.values_mutex)
 		checker.string_map_set(&m.members, name, val)
 	}
 }
 
+lb_lookup_member :: proc(m: ^lbModule, name: string) -> (lbSymbol, bool) {
+	sync.rw_mutex_shared_lock(&m.values_mutex)
+	defer sync.rw_mutex_shared_unlock(&m.values_mutex)
+	if found := checker.string_map_get(&m.members, name); found != nil do return found^, true
+	return {}, false
+}
+
 // Odin/src/llvm_backend_general.cpp:3793-3800
 lb_add_procedure_value :: proc(m: ^lbModule, p: ^lbProcedure) {
+	sync.rw_mutex_lock(&m.values_mutex)
+	defer sync.rw_mutex_unlock(&m.values_mutex)
 	checker.string_map_set(&m.procedures, p.name, p)
+}
+
+lb_lookup_procedure :: proc(m: ^lbModule, name: string) -> ^lbProcedure {
+	sync.rw_mutex_shared_lock(&m.values_mutex)
+	defer sync.rw_mutex_shared_unlock(&m.values_mutex)
+	if found := checker.string_map_get(&m.procedures, name); found != nil do return found^
+	return nil
 }
 
 // Odin/src/llvm_backend_general.cpp:4151-4186
@@ -1982,9 +2018,9 @@ lb_find_ident :: proc(
 			return found^
 		}
 	}
-	if found := checker.map_get(&m.values, e); found != nil {
+	if found, ok := lb_lookup_entity_symbol(m, e); ok {
 		// NOTE(bill): This is because pointers are already pointers in LLVM
-		value := lb_emit_symbol_value(p, found^)
+		value := lb_emit_symbol_value(p, found)
 		return value if found.kind == .Proc else lb_emit_load_ptr(p, value)
 	}
 	if e.kind == checker.Entity_Variable {
@@ -2004,7 +2040,7 @@ lb_find_procedure_value_from_entity :: proc(
 	assert(e != nil && checker.is_type_proc(e.type))
 	symbol := lb_find_symbol_from_entity(m, e)
 	return(
-		lb_emit_symbol_value(m.curr_procedure, symbol) if symbol.type != nil else {} \
+		lb_emit_symbol_value(lb_curr_procedure, symbol) if symbol.type != nil else {} \
 	)
 }
 
@@ -2015,8 +2051,10 @@ lb_generate_anonymous_proc_lit :: proc(
 	parent: ^lbProcedure = nil,
 ) -> lbValue {
 	assert(expr.kind == checker.Ast_ProcLit)
+	lb_lock_symbols(m)
+	defer lb_unlock_symbols(m)
 	pl := &expr.ProcLit
-	e := pl.decl.entity
+	e := sync.atomic_load(&pl.decl.entity)
 	if e == nil {
 		pos := checker.ast_token(expr).pos
 		token := checker.Token {
@@ -2036,22 +2074,23 @@ lb_generate_anonymous_proc_lit :: proc(
 		e.parent_proc_decl = pl.decl.parent
 		e.Procedure.is_anonymous = true
 		e.flags |= checker.EntityFlag_ProcBodyChecked
-		pl.decl.entity = e
+		sync.atomic_store(&pl.decl.entity, e)
 	}
-	caller := parent if parent != nil else m.curr_procedure
-	if found := checker.map_get(&m.values, e); found != nil {
+	caller := parent if parent != nil else lb_curr_procedure
+	if found, ok := lb_lookup_entity_symbol(m, e); ok {
 		if caller == nil {
-			return lb_static_symbol(m, found.type, found^)
+			return lb_static_symbol(m, found.type, found)
 		}
-		return lb_emit_symbol_value(caller, found^)
+		return lb_emit_symbol_value(caller, found)
 	}
 
 	symbol := lb_find_symbol_from_entity(m, e)
 	assert(symbol.type != nil)
 	m.elf_procs[symbol.id].binding = .Local
 	if parent != nil {
-		p := checker.string_map_must_get(&m.procedures, lb_get_entity_name(m, e))
-		append(&parent.children, p^)
+		p := lb_lookup_procedure(m, lb_get_entity_name(m, e))
+		assert(p != nil)
+		append(&parent.children, p)
 	} else {
 		lb_add_member(m, lb_get_entity_name(m, e), symbol)
 	}
@@ -2069,6 +2108,8 @@ lb_add_global_generated_with_name :: proc(
 	name: string,
 	entity_: ^^checker.Entity = nil,
 ) -> lbSymbol {
+	lb_lock_symbols(m)
+	defer lb_unlock_symbols(m)
 	symbol := lb_data_declare(m, type, name)
 	if value.type != nil do lb_data_write_initializer(m, symbol, value)
 	if entity_ != nil {

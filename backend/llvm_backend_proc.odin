@@ -216,10 +216,11 @@ lb_create_procedure :: proc(
 	is_foreign := entity.Procedure.is_foreign
 	if !is_foreign && type.Proc.is_polymorphic && !type.Proc.is_poly_specialized do return nil
 
+	lb_lock_symbols(m)
+	defer lb_unlock_symbols(m)
 	name := lb_get_entity_name(m, entity)
 	entity.code_gen_module = cast(^checker.lbModule)m
-	if found := checker.string_map_get(&m.procedures, name); found != nil {
-		p := found^
+	if p := lb_lookup_procedure(m, name); p != nil {
 		entity.code_gen_procedure = cast(^checker.lbProcedure)p
 		lb_add_entity_symbol(m, entity, {p.value.kind, p.value.id, entity.type})
 		if ignore_body || is_foreign || p.body != nil do return p
@@ -259,8 +260,9 @@ lb_create_dummy_procedure :: proc(
 ) -> ^lbProcedure {
 	context.allocator = m.allocator
 	assert(checker.base_type(type).kind == .Type_Proc)
-	if found := checker.string_map_get(&m.procedures, link_name); found != nil {
-		p := found^
+	lb_lock_symbols(m)
+	defer lb_unlock_symbols(m)
+	if p := lb_lookup_procedure(m, link_name); p != nil {
 		if p.is_foreign {
 			// Runtime declares startup and cleanup before their generated bodies exist.
 			assert(!p.is_done && checker.are_types_identical(p.type, type))
@@ -270,11 +272,12 @@ lb_create_dummy_procedure :: proc(
 			p.value.type = type
 			p.abi_function_type^ = lb_abi_function_type(type, m.allocator, m)
 			m.elf_procs[p.value.id].binding = .Local
-			checker.string_map_set(&m.members, link_name, p.value)
+			lb_add_member(m, link_name, p.value)
 		}
 		return p
 	}
-	assert(checker.string_map_get(&m.members, link_name) == nil)
+	_, found_member := lb_lookup_member(m, link_name)
+	assert(!found_member)
 
 	p := new(lbProcedure)
 	p.module = m
@@ -287,8 +290,8 @@ lb_create_dummy_procedure :: proc(
 	p.abi_function_type^ = lb_abi_function_type(type, m.allocator, m)
 	m.elf_procs.allocator = m.allocator
 	append(&m.elf_procs, Elf_Proc{name = link_name, binding = .Local})
-	checker.string_map_set(&m.procedures, p.name, p)
-	checker.string_map_set(&m.members, p.name, p.value)
+	lb_add_procedure_value(m, p)
+	lb_add_member(m, p.name, p.value)
 	return p
 }
 
@@ -420,7 +423,7 @@ lb_copy_indirect_arg_if_aliased :: proc(
 
 // 1201–1240; B5 fresh: implicit return and CFG completion on B1.
 lb_end_procedure_body :: proc(p: ^lbProcedure) {
-	assert(p.abi_body != nil && p.module.curr_procedure == p)
+	assert(p.abi_body != nil && lb_curr_procedure == p)
 	if p.current != nil &&
 	   !p.current.terminated &&
 	   p.abi_function_type.result.type == nil {
@@ -444,6 +447,8 @@ lb_build_nested_proc :: proc(
 ) {
 	assert(pd.body != nil)
 	m := p.module
+	lb_lock_symbols(m)
+	defer lb_unlock_symbols(m)
 
 	if sync.atomic_load_explicit(&e.min_dep_count, .Relaxed) == 0 ||
 	   e.code_gen_procedure != nil {
@@ -465,7 +470,7 @@ lb_build_nested_proc :: proc(
 
 	lb_add_entity_symbol(m, e, value)
 	append(&p.children, nested_proc)
-	append(&m.procedures_to_generate, nested_proc)
+	lb_enqueue_procedure(m, nested_proc)
 }
 
 // 1271–1284
@@ -505,7 +510,7 @@ lb_lookup_runtime_procedure_symbol :: proc(
 // 1561–1566
 lb_lookup_runtime_procedure :: proc(m: ^lbModule, name: string) -> lbValue {
 	symbol := lb_lookup_runtime_procedure_symbol(m, name)
-	p := m.curr_procedure
+	p := lb_curr_procedure
 	assert(p != nil && p.module == m)
 	return lb_emit_symbol_value(p, symbol)
 }
@@ -909,8 +914,7 @@ lb_build_builtin_proc :: proc(
 					false,
 				)
 			}
-			array := lb_data_declare(m, array_type)
-			lb_data_set_image(m, array, backing)
+			array := lb_data_declare_image(m, array_type, backing)
 
 			image := lb_data_image(m, tv.type)
 			lb_data_write_reloc(&image, 0, array)

@@ -5,6 +5,7 @@ import "../vendored/odin-son/bac"
 import "core:fmt"
 import "core:math/big"
 import "core:strings"
+import "core:sync"
 
 // Module constants may require a data symbol and relocations before a
 // procedure can materialize their value.
@@ -174,6 +175,8 @@ lb_get_const_string :: proc(m: ^lbModule, value: lbValue) -> string {
 	assert(len(image.relocs) == 1)
 	reloc := image.relocs[0]
 	assert(reloc.offset == 0 && reloc.kind == .Data && reloc.addend >= 0)
+	lb_lock_symbols(m)
+	defer lb_unlock_symbols(m)
 	return(
 		transmute(string)m.elf_data[reloc.id].bytes[int(reloc.addend):][:length] \
 	)
@@ -362,6 +365,8 @@ lb_source_code_location_global_ptr :: proc(
 	name: string,
 ) -> lbValue {
 	image := loc.static_value.image
+	lb_lock_symbols(m)
+	defer lb_unlock_symbols(m)
 	for item, i in m.elf_data {
 		if item.name != name || !lb_data_images_equal(item, image) do continue
 		return lb_static_symbol(
@@ -574,8 +579,9 @@ lb_write_exact :: proc(
 			assert(expr != nil)
 			if expr.kind == .Ast_ProcLit {
 				lb_generate_anonymous_proc_lit(m, expr)
-				assert(expr.ProcLit.decl.entity != nil)
-				symbol := lb_find_symbol_from_entity(m, expr.ProcLit.decl.entity)
+				entity := sync.atomic_load(&expr.ProcLit.decl.entity)
+				assert(entity != nil)
+				symbol := lb_find_symbol_from_entity(m, entity)
 				assert(symbol.kind == .Proc && symbol.type != nil)
 				lb_data_write_reloc(image, offset, symbol)
 				return
@@ -1086,8 +1092,7 @@ lb_write_soa_compound :: proc(
 		}
 	}
 	if storage != t {
-		symbol := lb_data_declare(m, storage)
-		lb_data_set_image(m, symbol, backing)
+		symbol := lb_data_declare_image(m, storage, backing)
 		for column in 0 ..< int(columns) {
 			lb_data_write_reloc(
 				image,

@@ -17,14 +17,17 @@ lb_emit_c_scalar_call :: proc(
 	result: ^Type,
 ) -> lbValue {
 	m := p.module
-	if found := checker.string_map_get(&m.members, name); found != nil {
+	lb_lock_symbols(m)
+	if found, ok := lb_lookup_member(m, name); ok {
 		assert(found.kind == .Proc)
+		imported := m.elf_procs[found.id].binding == .Undefined
+		lb_unlock_symbols(m)
 		return lb_emit_call(
 			p,
 			found.id,
 			args,
 			result,
-			m.elf_procs[found.id].binding == .Undefined,
+			imported,
 		)
 	}
 
@@ -43,6 +46,7 @@ lb_emit_c_scalar_call :: proc(
 	id := u32(len(m.elf_procs))
 	append(&m.elf_procs, Elf_Proc{name = name, binding = .Undefined})
 	lb_add_member(m, name, {.Proc, id, type})
+	lb_unlock_symbols(m)
 	return lb_emit_call(p, id, args, result, imported = true)
 }
 
@@ -92,8 +96,9 @@ build_object :: proc(
 	if .Inline in m.abi_opt_flags do m.inline_procs.allocator = m.allocator
 	pool: lbBackendPool
 	_, pool.profile = os.lookup_env("ODINC2_BACKEND_STATS", context.allocator)
+	_, pool.trace = os.lookup_env("ODINC2_BACKEND_TIMELINE", context.allocator)
+	pool.profile = pool.profile || pool.trace
 	m.backend_pool = &pool
-	m.body_results.allocator = m.allocator
 	lb_backend_start(&pool, count)
 	defer lb_backend_destroy(&pool)
 	defer if pool.profile do lb_report_backend_timing(&pool, time.tick_since(begin))
@@ -112,15 +117,31 @@ build_object :: proc(
 lb_report_backend_timing :: proc(pool: ^lbBackendPool, elapsed: time.Duration) {
 	t := pool.timing
 	idle: time.Duration
-	for &worker in pool.workers do idle += worker.lowering_idle
+	bodies_created := pool.serial_worker.bodies_created
+	for &worker in pool.workers {
+		idle += t.lowering - worker.busy
+		bodies_created += worker.bodies_created
+	}
 	ms :: time.duration_milliseconds
 	fmt.eprintf(
-		"odinc2 backend: total_ms=%.2f lower_ms=%.2f serial_tail_ms=%.2f producer_work_ms=%.2f producer_tasks=%d tail_join_ms=%.2f commit_ms=%.2f graph_ms=%.2f inline_ms=%.2f emit_ms=%.2f elf_ms=%.2f worker_idle_ms=%.2f queue_mean=%.2f queue_max=%d queue_capacity=%d bodies_created=%d largest_ready_ms=%.2f scc_done_ms=%.2f largest=%s\n",
-		ms(elapsed), ms(t.lowering), ms(t.serial_tail), ms(t.producer_wait), t.producer_tasks, ms(t.tail_join),
-		ms(t.commit), ms(t.call_graph), ms(t.inline), ms(t.emission), ms(t.elf), ms(idle),
-		f64(t.queued_sum) / f64(max(1, t.submissions)), t.queued_max, len(pool.queue),
-		t.bodies_created, ms(t.largest_ready), ms(t.scc_done), t.largest_name,
+		"odinc2 backend: total_ms=%.2f prelude_ms=%.2f lower_ms=%.2f serial_tail_ms=%.2f graph_ms=%.2f inline_ms=%.2f emit_ms=%.2f elf_ms=%.2f worker_idle_ms=%.2f bodies_created=%d largest_ready_ms=%.2f scc_done_ms=%.2f largest=%s\n",
+		ms(elapsed), ms(t.prelude), ms(t.lowering), ms(t.serial_tail),
+		ms(t.call_graph), ms(t.inline), ms(t.emission), ms(t.elf), ms(idle),
+		bodies_created, ms(t.largest_ready), ms(t.scc_done), t.largest_name,
 	)
+	if pool.worklist.largest != nil {
+		fmt.eprintf(
+			"odinc2 backend worklist: largest_finish_ms=%.2f cpu_begin=%d cpu_end=%d largest=%s\n",
+			ms(t.work_largest_finish), t.work_largest_cpu_begin, t.work_largest_cpu_end,
+			pool.worklist.largest.name,
+		)
+		for &worker, i in pool.workers {
+			fmt.eprintf("odinc2 backend worker %d: busy_ms=%.2f idle_ms=%.2f\n", i, ms(worker.busy), ms(t.lowering - worker.busy))
+			for span in worker.spans {
+				fmt.eprintf("odinc2 backend span %d %.3f %.3f\n", i, ms(span.begin), ms(span.end))
+			}
+		}
+	}
 	if t.emission_longest > 0 {
 		fmt.eprintf(
 			"odinc2 backend emission: worker_ms=%.2f longest_ms=%.2f longest=%s\n",

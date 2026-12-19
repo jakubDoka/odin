@@ -78,11 +78,11 @@ lb_typeid :: proc(type: ^Type) -> u64 {
 lb_type_info :: proc(p: ^lbProcedure, type: ^Type) -> lbValue {
 	assert(!checker.build_context.no_rtti)
 	i := checker.type_info_index(p.module.info, type, true)
-	table := checker.string_map_get(&p.module.members, LB_TYPE_INFO_DATA_NAME)
-	assert(table != nil && i >= 0)
+	table, found := lb_lookup_member(p.module, LB_TYPE_INFO_DATA_NAME)
+	assert(found && i >= 0)
 	ptr := lb_emit_symbol_addend(
 		p,
-		table^,
+		table,
 		i64(i) * 8,
 		checker.alloc_type_pointer(checker.t_type_info_ptr),
 	)
@@ -133,13 +133,11 @@ lb_setup_type_info_data :: proc(m: ^lbModule) { 	// NOTE(bill): Setup type_info 
 	context.allocator = m.allocator
 	types := m.info.type_info_types_hash_map[:]
 	count := len(types)
-	assert(
-		count > 0 &&
-		checker.string_map_get(&m.members, LB_TYPE_INFO_DATA_NAME) == nil,
-	)
+	_, found := lb_lookup_member(m, LB_TYPE_INFO_DATA_NAME)
+	assert(count > 0 && !found)
 	table_type := checker.alloc_type_array(checker.t_type_info_ptr, i64(count))
 	table := lb_data_declare(m, table_type, LB_TYPE_INFO_DATA_NAME)
-	checker.string_map_set(&m.members, LB_TYPE_INFO_DATA_NAME, table)
+	lb_add_member(m, LB_TYPE_INFO_DATA_NAME, table)
 
 	records := make([]lbSymbol, count)
 	records[0] = lb_data_declare(m, checker.t_type_info, "__$ti-0")

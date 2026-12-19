@@ -103,6 +103,8 @@ lb_data_declare :: proc(
 	name := "",
 	binding: Elf_Binding = .Local,
 ) -> lbSymbol {
+	lb_lock_symbols(m)
+	defer lb_unlock_symbols(m)
 	assert(len(m.elf_data) < int(ELF_LIBCALL_BASE))
 	context.allocator = m.allocator
 	name := name
@@ -128,11 +130,21 @@ lb_data_declare :: proc(
 }
 
 lb_data_set_image :: proc(m: ^lbModule, symbol: lbSymbol, image: lbDataImage) {
+	lb_lock_symbols(m)
+	defer lb_unlock_symbols(m)
 	assert(symbol.kind == .Data)
 	item := &m.elf_data[symbol.id]
 	assert(item.binding != .Undefined && len(item.bytes) == len(image.bytes))
 	item.bytes = image.bytes
 	item.relocs = image.relocs[:]
+}
+
+lb_data_declare_image :: proc(m: ^lbModule, t: ^Type, image: lbDataImage, name := "") -> lbSymbol {
+	lb_lock_symbols(m)
+	defer lb_unlock_symbols(m)
+	symbol := lb_data_declare(m, t, name)
+	lb_data_set_image(m, symbol, image)
+	return symbol
 }
 
 lb_data_write_bits :: proc(
@@ -174,6 +186,8 @@ lb_data_string_backing :: proc(
 	custom_link_section := false,
 ) -> lbSymbol {
 	context.allocator = m.allocator
+	lb_lock_symbols(m)
+	defer lb_unlock_symbols(m)
 	cache := &m.const_strings if elem == checker.t_u8 else &m.const_string16s
 	key := transmute(string)bytes
 	if !custom_link_section {
@@ -317,6 +331,8 @@ lb_capture_static_value :: proc(p: ^lbProcedure, value: lbValue) -> lbValue {
 }
 
 lb_data_storage :: proc(m: ^lbModule, value: lbValue) -> lbSymbol {
+	lb_lock_symbols(m)
+	defer lb_unlock_symbols(m)
 	data := value.static_value
 	assert(data != nil)
 	if data.storage.type == nil {

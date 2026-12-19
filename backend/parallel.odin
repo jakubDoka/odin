@@ -1,13 +1,13 @@
 package backend
 
+import "../checker"
 import "../vendored/odin-son/utils/arna"
 import "base:runtime"
 import "core:container/priority_queue"
 import "core:mem"
 import "core:sync"
+import "core:sys/linux"
 import "core:time"
-
-LB_QUEUE_PER_THREAD :: 4
 
 /// With `threads` above one every stage is a job for `threads` worker threads and
 /// the thread that calls into the backend only starts stages and waits for them.
@@ -16,34 +16,73 @@ LB_QUEUE_PER_THREAD :: 4
 lbBackendPool :: struct {
 	threads:     int,
 	workers:     []lbBackendWorker,
-	queue:       []^lbAbiBodyStorage,
-	queued:      int,
-	closed:      bool,
-	mutex:       sync.Mutex,
-	not_empty:   sync.Cond,
-	free_bodies: ^lbAbiBodyStorage,
-	body_mutex:  sync.Mutex,
-	// Belongs to whichever single job runs at a time: lowering's own tails and the serial mode.
+	worklist:    lbProcedureWorklist,
+	serial_worker: lbBackendWorker,
+	// Belongs to the single-threaded pipeline.
 	emission:    lbAbiEmitStorage,
 	profile:     bool,
+	trace:       bool,
+	work_begin:  time.Tick,
 	timing:      lbBackendTiming,
 }
 
 lbBackendWorker :: struct {
 	permanent:     mem.Dynamic_Arena,
 	temporary:     arna.Allocator,
-	lowering_idle: time.Duration,
+	busy:          time.Duration,
+	spans:         [dynamic]lbBackendSpan,
 	emission:      lbAbiEmitStorage,
+	free_bodies:   ^lbAbiBodyStorage,
+	bodies_created: int,
+}
+
+@(private, thread_local) lb_backend_worker: ^lbBackendWorker
+@(private, thread_local) lb_curr_procedure: ^lbProcedure
+@(private, thread_local) lb_symbols_depth: int
+
+lb_lock_symbols :: proc(m: ^lbModule) {
+	sync.recursive_mutex_lock(&m.symbols_mutex)
+	lb_symbols_depth += 1
+}
+
+lb_unlock_symbols :: proc(m: ^lbModule) {
+	lb_symbols_depth -= 1
+	sync.recursive_mutex_unlock(&m.symbols_mutex)
 }
 
 lbBackendTiming :: struct {
-	lowering, serial_tail, producer_wait, tail_join, commit: time.Duration,
+	prelude, lowering, serial_tail:                        time.Duration,
 	call_graph, inline, emission, elf:                       time.Duration,
 	emission_worker_time, emission_longest:                  time.Duration,
 	largest_ready, scc_done:                                 time.Duration,
 	emission_longest_name, largest_name:                     string,
-	queued_max, queued_sum, submissions:                     int,
-	bodies_created, producer_tasks:                          int,
+	work_largest_finish:                                     time.Duration,
+	work_largest_cpu_begin, work_largest_cpu_end:            u32,
+}
+
+lbBackendSpan :: struct {
+	begin, end: time.Duration,
+}
+
+lbProcedureWorklist :: struct {
+	heap:       priority_queue.Priority_Queue(lbProcedureTask),
+	mutex:      sync.Mutex,
+	ready:      sync.Cond,
+	in_flight:  int,
+	next_index: int,
+	only_first: bool,
+	first_done: int,
+	largest:    ^lbProcedure,
+	awaiting_parent:  map[^checker.DeclInfo][dynamic]lbProcedureTask,
+	first_parents:    map[^checker.DeclInfo]struct{},
+	has_dependencies: bool,
+}
+
+lbProcedureTask :: struct {
+	p:           ^lbProcedure,
+	span, index: int,
+	first:       bool,
+	matches:     bool,
 }
 
 lbReadyQueue :: struct {
@@ -64,9 +103,9 @@ lb_backend_start :: proc(pool: ^lbBackendPool, count: int) {
 	pool.threads = count
 	if count == 1 do return
 	heap := runtime.heap_allocator()
-	pool.queue = make([]^lbAbiBodyStorage, LB_QUEUE_PER_THREAD * count, heap)
 	pool.workers = make([]lbBackendWorker, count, heap)
 	for &worker in pool.workers {
+		worker.spans.allocator = heap
 		mem.dynamic_arena_init(&worker.permanent, heap, heap)
 		err := arna.init(&worker.temporary, 1 << 30)
 		assert(err == nil)
@@ -75,19 +114,28 @@ lb_backend_start :: proc(pool: ^lbBackendPool, count: int) {
 
 lb_backend_destroy :: proc(pool: ^lbBackendPool) {
 	heap := runtime.heap_allocator()
-	for body := pool.free_bodies; body != nil; body = pool.free_bodies {
-		pool.free_bodies = body.next_free
-		lb_abi_destroy_body_storage(body)
-		free(body, heap)
-	}
+	destroy_bodies(&pool.serial_worker, heap)
 	lb_abi_destroy_emit_storage(&pool.emission)
 	for &worker in pool.workers {
+		delete(worker.spans)
+		destroy_bodies(&worker, heap)
 		lb_abi_destroy_emit_storage(&worker.emission)
 		arna.destroy(&worker.temporary)
 		mem.dynamic_arena_destroy(&worker.permanent)
 	}
-	delete(pool.queue, heap)
+	priority_queue.destroy(&pool.worklist.heap)
+	for _, pending in pool.worklist.awaiting_parent do delete(pending)
+	delete(pool.worklist.awaiting_parent)
+	delete(pool.worklist.first_parents)
 	delete(pool.workers, heap)
+
+	destroy_bodies :: proc(worker: ^lbBackendWorker, heap: mem.Allocator) {
+		for body := worker.free_bodies; body != nil; body = worker.free_bodies {
+			worker.free_bodies = body.next_free
+			lb_abi_destroy_body_storage(body)
+			free(body, heap)
+		}
+	}
 }
 
 lb_backend_worker_allocators :: proc(
@@ -95,101 +143,188 @@ lb_backend_worker_allocators :: proc(
 ) -> (
 	permanent, temporary: mem.Allocator,
 ) {
+	lb_backend_worker = worker
 	return mem.dynamic_arena_allocator(&worker.permanent), arna.allocator(&worker.temporary)
 }
 
-lb_backend_submit :: proc(
-	pool: ^lbBackendPool,
-	body: ^lbAbiBodyStorage,
-	allocator: mem.Allocator,
-) {
-	sync.mutex_lock(&pool.mutex)
-	defer sync.mutex_unlock(&pool.mutex)
-	assert(!pool.closed)
-	for pool.queued == len(pool.queue) {
-		// Every worker has a backlog, so waiting would idle this one; the
-		// smallest procedure delays lowering the least.
-		begin: time.Tick
-		if pool.profile do begin = time.tick_now()
-		small := lb_backend_pop_body(pool, smallest = true)
-		sync.mutex_unlock(&pool.mutex)
-		lb_body_task_run(small, small.task.result, allocator, &pool.emission)
-		lb_backend_release_body(pool, small)
-		sync.mutex_lock(&pool.mutex)
-		if pool.profile {
-			pool.timing.producer_wait += time.tick_since(begin)
-			pool.timing.producer_tasks += 1
+lb_enqueue_procedure :: proc(m: ^lbModule, p: ^lbProcedure) {
+	if m.backend_pool.threads == 1 || !m.prelude_done {
+		append(&m.procedures_to_generate, p)
+		return
+	}
+
+	assert(lb_symbols_depth > 0 && lb_curr_procedure != nil)
+	if p.is_foreign || p.worklist_queued do return
+	p.worklist_queued = true
+	// Even a discovery made by an eager helper may depend on the outer body.
+	outer := lb_curr_procedure
+	for outer.abi_parent != nil do outer = outer.abi_parent
+	append(&outer.abi_body.discovered, p)
+}
+
+lb_worklist_task :: proc(work: ^lbProcedureWorklist, p: ^lbProcedure) -> lbProcedureTask {
+	matches := lb_dev_first_matches(p.name)
+	decl := checker.decl_info_of_entity(p.entity)
+	task := lbProcedureTask{
+		p = p, index = work.next_index, matches = matches,
+		first = matches || decl in work.first_parents,
+	}
+	work.next_index += 1
+	if p.body != nil && p.body.kind == .Ast_BlockStmt {
+		block := &p.body.BlockStmt
+		task.span = int(block.close.pos.offset - block.open.pos.offset)
+	}
+	return task
+}
+
+lb_worklist_parent :: proc(p: ^lbProcedure) -> ^checker.DeclInfo {
+	decl := checker.decl_info_of_entity(p.entity)
+	if decl == nil do return nil
+	// A top-level procedure literal can have a global initializer as its parent declaration.
+	return lb_enclosing_proc_decl(decl)
+}
+
+lb_worklist_init :: proc(m: ^lbModule) {
+	work := &m.backend_pool.worklist
+	sync.mutex_lock(&work.mutex)
+	defer sync.mutex_unlock(&work.mutex)
+	heap := runtime.heap_allocator()
+	tasks := make([dynamic]lbProcedureTask, 0, len(m.procedures_to_generate), heap)
+	if len(dev_first_procs) != 0 {
+		work.first_parents = make(map[^checker.DeclInfo]struct{}, heap)
+		for p in m.procedures_to_generate {
+			if p.is_done || p.is_foreign || !lb_dev_first_matches(p.name) do continue
+			work.only_first = dev_only_procs
+			for parent := lb_worklist_parent(p); parent != nil; parent = lb_enclosing_proc_decl(parent) {
+				work.first_parents[parent] = {}
+			}
 		}
 	}
-	pool.queue[pool.queued] = body
-	pool.queued += 1
-	if pool.profile {
-		pool.timing.queued_sum += pool.queued
-		pool.timing.queued_max = max(pool.timing.queued_max, pool.queued)
-		pool.timing.submissions += 1
+	work.awaiting_parent = make(map[^checker.DeclInfo][dynamic]lbProcedureTask, heap)
+	for p in m.procedures_to_generate {
+		if p.is_done || p.is_foreign || p.worklist_queued do continue
+		p.worklist_queued = true
+		task := lb_worklist_task(work, p)
+		if parent := lb_worklist_parent(p); parent != nil {
+			// A local procedure passed to a $ parameter can appear in the initial list.
+			if e := parent.entity; e != nil && e.code_gen_procedure != nil {
+				owner := (^lbProcedure)(e.code_gen_procedure)
+				if owner.is_done {
+					append(&tasks, task)
+					continue
+				}
+			}
+			pending := work.awaiting_parent[parent]
+			pending.allocator = heap
+			append(&pending, task)
+			work.awaiting_parent[parent] = pending
+		} else {
+			append(&tasks, task)
+		}
 	}
-	sync.cond_signal(&pool.not_empty)
+	work.has_dependencies = len(work.awaiting_parent) != 0
+	clear(&m.procedures_to_generate)
+	priority_queue.init_from_dynamic_array(
+		&work.heap, tasks,
+		proc(a, b: lbProcedureTask) -> bool {
+			if a.first != b.first do return a.first
+			if a.span != b.span do return a.span > b.span
+			return a.index < b.index
+		},
+		priority_queue.default_swap_proc(lbProcedureTask),
+	)
+	if first, ok := priority_queue.peek_safe(work.heap); ok {
+		work.largest = first.p
+	}
 }
 
-lb_backend_close :: proc(pool: ^lbBackendPool) {
-	if len(pool.workers) == 0 do return
-	sync.mutex_lock(&pool.mutex)
-	pool.closed = true
-	sync.cond_broadcast(&pool.not_empty)
-	sync.mutex_unlock(&pool.mutex)
+lb_worklist_publish :: proc(work: ^lbProcedureWorklist, parent: ^lbProcedure, discovered: []^lbProcedure) {
+	if !work.has_dependencies && len(discovered) == 0 do return
+	sync.mutex_lock(&work.mutex)
+	defer sync.mutex_unlock(&work.mutex)
+	decl := checker.decl_info_of_entity(parent.entity)
+	if pending, ok := work.awaiting_parent[decl]; ok {
+		for task in pending {
+			err := priority_queue.push(&work.heap, task)
+			assert(err == .None)
+			sync.cond_signal(&work.ready)
+		}
+		delete_key(&work.awaiting_parent, decl)
+		delete(pending)
+	}
+	for p in discovered {
+		err := priority_queue.push(&work.heap, lb_worklist_task(work, p))
+		assert(err == .None)
+		sync.cond_signal(&work.ready)
+	}
 }
 
-lb_backend_run_queue :: proc(worker: ^lbBackendWorker, pool: ^lbBackendPool) {
+lb_worklist_pop :: proc(work: ^lbProcedureWorklist) -> (lbProcedureTask, bool) {
+	sync.mutex_lock(&work.mutex)
+	defer sync.mutex_unlock(&work.mutex)
 	for {
-		body := lb_backend_next_body(pool, &worker.lowering_idle)
-		if body == nil do return
-		lb_body_task_run(body, body.task.result, context.allocator, &worker.emission)
-		lb_backend_release_body(pool, body)
+		task, ok := priority_queue.peek_safe(work.heap)
+		if ok && (!work.only_first || task.first) {
+			task = priority_queue.pop(&work.heap)
+			work.in_flight += 1
+			return task, true
+		}
+		if work.in_flight == 0 do return {}, false
+		sync.cond_wait(&work.ready, &work.mutex)
+	}
+}
+
+lb_worklist_finish :: proc(work: ^lbProcedureWorklist, task: lbProcedureTask) {
+	sync.mutex_lock(&work.mutex)
+	defer sync.mutex_unlock(&work.mutex)
+	if work.only_first && task.matches do work.first_done += 1
+	work.in_flight -= 1
+	if work.in_flight == 0 do sync.cond_broadcast(&work.ready)
+}
+
+lb_backend_run_worklist :: proc(index: int, data: rawptr) {
+	m := (^lbModule)(data)
+	pool := m.backend_pool
+	work := &pool.worklist
+	worker := &pool.workers[index]
+	_, context.temp_allocator = lb_backend_worker_allocators(worker)
+	context.allocator = m.allocator
+	for {
+		task, ok := lb_worklist_pop(work)
+		if !ok do return
+		begin: time.Tick
+		largest := pool.profile && task.p == work.largest
+		if largest do linux.getcpu(&pool.timing.work_largest_cpu_begin, nil)
+		if pool.profile do begin = time.tick_now()
+		lb_generate_procedure(m, task.p)
 		arna.reset(&worker.temporary, false)
+		if pool.profile {
+			end := time.tick_now()
+			worker.busy += time.tick_diff(begin, end)
+			if largest {
+				linux.getcpu(&pool.timing.work_largest_cpu_end, nil)
+				pool.timing.work_largest_finish = time.tick_diff(pool.work_begin, end)
+			}
+			if pool.trace {
+				append(&worker.spans, lbBackendSpan{
+					time.tick_diff(pool.work_begin, begin), time.tick_diff(pool.work_begin, end),
+				})
+			}
+		}
+		lb_worklist_finish(work, task)
 	}
-}
-
-lb_backend_next_body :: proc(
-	pool: ^lbBackendPool,
-	idle: ^time.Duration = nil,
-) -> ^lbAbiBodyStorage {
-	sync.mutex_lock(&pool.mutex)
-	defer sync.mutex_unlock(&pool.mutex)
-	begin: time.Tick
-	if pool.profile && idle != nil && pool.queued == 0 && !pool.closed do begin = time.tick_now()
-	for pool.queued == 0 && !pool.closed do sync.cond_wait(&pool.not_empty, &pool.mutex)
-	if begin != {} do idle^ += time.tick_since(begin)
-	if pool.queued == 0 do return nil
-	// The largest procedures go first so that none is left running alone at the end.
-	return lb_backend_pop_body(pool, smallest = false)
-}
-
-lb_backend_pop_body :: proc(pool: ^lbBackendPool, smallest: bool) -> ^lbAbiBodyStorage {
-	assert(pool.queued != 0)
-	pick := 0
-	for body, i in pool.queue[1:pool.queued] {
-		size := body.task.ir.gvn
-		best := pool.queue[pick].task.ir.gvn
-		if smallest ? size < best : size > best do pick = i + 1
-	}
-	body := pool.queue[pick]
-	pool.queued -= 1
-	pool.queue[pick] = pool.queue[pool.queued]
-	pool.queue[pool.queued] = nil
-	return body
 }
 
 lb_backend_take_body :: proc(pool: ^lbBackendPool) -> ^lbAbiBodyStorage {
-	parallel := len(pool.workers) != 0
-	if parallel do sync.mutex_lock(&pool.body_mutex)
-	body := pool.free_bodies
+	worker := lb_backend_worker
+	if worker == nil do worker = &pool.serial_worker
+	body := worker.free_bodies
 	if body != nil {
-		pool.free_bodies = body.next_free
+		worker.free_bodies = body.next_free
 		body.next_free = nil
 	} else if pool.profile {
-		pool.timing.bodies_created += 1
+		worker.bodies_created += 1
 	}
-	if parallel do sync.mutex_unlock(&pool.body_mutex)
 
 	if body == nil {
 		body = new(lbAbiBodyStorage, runtime.heap_allocator())
@@ -203,11 +338,11 @@ lb_backend_release_body :: proc(pool: ^lbBackendPool, body: ^lbAbiBodyStorage) {
 	body.task = {}
 	body.saved = {}
 	body.inline_hints = nil
-	parallel := len(pool.workers) != 0
-	if parallel do sync.mutex_lock(&pool.body_mutex)
-	body.next_free = pool.free_bodies
-	pool.free_bodies = body
-	if parallel do sync.mutex_unlock(&pool.body_mutex)
+	body.discovered = {}
+	worker := lb_backend_worker
+	if worker == nil do worker = &pool.serial_worker
+	body.next_free = worker.free_bodies
+	worker.free_bodies = body
 }
 
 lb_ready_push :: proc(queue: ^lbReadyQueue, id: int) {

@@ -86,7 +86,8 @@ lb_build_builtin_x86_query :: proc(
 	assert(checker.type_size_of(type) == 4 * i64(len(args) * 2))
 
 	m := p.module
-	if checker.string_map_get(&m.members, name) == nil {
+	lb_lock_symbols(m)
+	if _, found := lb_lookup_member(m, name); !found {
 		types := [3]^Type{checker.t_u32, checker.t_u32, checker.t_rawptr}
 		types[len(args)] = checker.t_rawptr
 		helper := checker.alloc_type_proc_from_types(
@@ -103,6 +104,7 @@ lb_build_builtin_x86_query :: proc(
 		)
 		lb_add_member(m, name, {.Proc, symbol, helper})
 	}
+	lb_unlock_symbols(m)
 
 	values: [3]lbValue
 	for arg, i in args {
