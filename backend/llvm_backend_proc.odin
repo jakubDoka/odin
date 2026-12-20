@@ -724,6 +724,20 @@ lb_build_builtin_simd_proc :: proc(
 		return lb_unsupported_builtin(p, expr, tv.type, builtin_id, .SIMD)
 	}
 
+	// Byte lanes of a 128-bit vector have single SSE2 instructions.
+	if builtin_id == .BuiltinProc_simd_lanes_eq || is_mask_extract {
+		if lane, ok := lb_simd_integer_lane(checker.type_of_expr(args[0])); ok && lane == .I8 {
+			first := lb_build_expr(p, args[0])
+			if lb_builtin_path_ended(p) do return {}
+			if is_mask_extract do return lb_emit_simd_extract_bits(p, first, is_msbs, tv.type)
+
+			first = lb_snapshot_value(p, first)
+			second := lb_build_expr(p, args[1])
+			if lb_builtin_path_ended(p) do return {}
+			return lb_emit_simd_lanes_eq(p, first, second, tv.type)
+		}
+	}
+
 	assert(1 <= len(args) && len(args) <= 3)
 	elems: [3]^Type
 	for arg, i in args {

@@ -7,6 +7,7 @@ import "../vendored/odin-son/bac/ssa"
 import "../vendored/odin-son/utils/arna"
 import "base:intrinsics"
 import "base:runtime"
+import "core:slice"
 
 Type :: checker.Type
 
@@ -653,34 +654,20 @@ lb_copy_memory :: proc(
 	if bac.get_node(&p.ir, count).dt != .I64 {
 		count = lb_retain(p, bac.add_un_op(&p.ir, "length", .U_Conv, .I64, count))
 	}
-	count_value := lbValue {
-		node = count,
-		type = checker.t_uintptr,
-	}
-	done := lb_create_block(p, "bytes.done")
-	if overlapping && src.node != 0 {
-		forward := lb_create_block(p, "bytes.forward")
-		backward := lb_create_block(p, "bytes.backward")
-		src_bits := lbValue {
-			node = src.node,
-			type = checker.t_uintptr,
-		}
-		dst_bits := lbValue {
-			node = dst.node,
-			type = checker.t_uintptr,
-		}
-		lb_emit_if(
+	// Copy lowers to memmove, so it also covers the overlapping case.
+	b := lb_current_block(p)
+	if src.node != 0 {
+		b.mem = lb_retain(
 			p,
-			lb_emit_compare(p, .U_Lt, src_bits, dst_bits),
-			backward,
-			forward,
+			bac.add_copy(&p.ir, "copy", b.ctrl, b.mem, dst.node, src.node, count),
 		)
-		lb_start_block(p, backward)
-		copy_loop(p, dst, src, count_value, done, true)
-		lb_start_block(p, forward)
+	} else {
+		zero := lb_retain(p, bac.add_c_int(&p.ir, "zero", .I8, 0))
+		b.mem = lb_retain(
+			p,
+			bac.add_set(&p.ir, "zero", b.ctrl, b.mem, dst.node, zero, count),
+		)
 	}
-	copy_loop(p, dst, src, count_value, done, false)
-	lb_start_block(p, done)
 
 	copy_inline :: proc(p: ^lbProcedure, dst, src: lbValue, size: i64) {
 		if size == 0 do return
@@ -718,57 +705,6 @@ lb_copy_memory :: proc(
 				bac.add_store(&p.ir, "copy.store", b.ctrl, b.mem, addr, values[i]),
 			)
 		}
-	}
-
-	copy_loop :: proc(
-		p: ^lbProcedure,
-		dst, src, count: lbValue,
-		done: ^lbBlock,
-		backward: bool,
-	) {
-		header := lb_create_block(p, "bytes.loop", true)
-		body := lb_create_block(p, "bytes.body")
-		entry := lb_emit_jump(p, header)
-		lb_start_block(p, header)
-		index_phi := lb_create_phi(p, "bytes.index", checker.t_uintptr)
-		zero := lb_const_int(p, checker.t_uintptr, 0)
-		one := lb_const_int(p, checker.t_uintptr, 1)
-		lb_add_phi_incoming(index_phi, entry, count if backward else zero)
-		index := index_phi.value
-		limit := zero if backward else count
-		lb_emit_if(p, lb_emit_compare(p, .Ne, index, limit), body, done)
-
-		lb_start_block(p, body)
-		step: bac.Bin_Op = .Sub if backward else .Add
-		next := lb_emit_binop(p, step, index, one)
-		offset := next if backward else index
-		b := lb_current_block(p)
-		byte := bac.add_c_int(&p.ir, "zero", .I8, 0)
-		if src.node != 0 {
-			src_addr := bac.add_bin_op(
-				&p.ir,
-				"bytes.src",
-				.Add,
-				.I64,
-				src.node,
-				offset.node,
-			)
-			byte = ssa.add_load(&p.ir, "copy.load", .I8, b.ctrl, b.mem, src_addr)
-		}
-		dst_addr := bac.add_bin_op(
-			&p.ir,
-			"bytes.dst",
-			.Add,
-			.I64,
-			dst.node,
-			offset.node,
-		)
-		b.mem = lb_retain(
-			p,
-			bac.add_store(&p.ir, "copy.store", b.ctrl, b.mem, dst_addr, byte),
-		)
-		backedge := lb_emit_jump(p, header)
-		lb_add_phi_incoming(index_phi, backedge, next)
 	}
 }
 
@@ -883,7 +819,15 @@ lb_emit_simd_arith :: proc(
 		lane = lane,
 	)
 
-	// E2 aggregate consumers require an address-backed result.
+	return lb_store_simd_v128(p, value, type)
+}
+
+// E2 aggregate consumers require an address-backed result.
+lb_store_simd_v128 :: proc(
+	p: ^lbProcedure,
+	value: bac.Node_ID,
+	type: ^Type,
+) -> lbValue {
 	slot := lb_add_local_generated(p, type, false)
 	b := lb_current_block(p)
 	b.mem = lb_retain(
@@ -891,6 +835,86 @@ lb_emit_simd_arith :: proc(
 		bac.add_store(&p.ir, "simd.store", b.ctrl, b.mem, slot.node, value),
 	)
 	return {node = slot.node, type = type, is_address = true}
+}
+
+// A 16 byte vector moves as one V128 value, so bac forwards it from the store to
+// the next load of the same slot instead of splitting it into two words.
+lb_copy_simd_v128 :: proc(p: ^lbProcedure, dst, src: bac.Node_ID) {
+	b := lb_current_block(p)
+	value := ssa.add_load(&p.ir, "simd.copy", .V128, b.ctrl, b.mem, src)
+	b.mem = lb_retain(
+		p,
+		bac.add_store(&p.ir, "simd.copy", b.ctrl, b.mem, dst, lb_retain(p, value)),
+	)
+}
+
+lb_is_simd_v128 :: proc(type: ^Type) -> bool {
+	return checker.is_type_simd_vector(type) && checker.type_size_of(type) == 16
+}
+
+// SSE2 broadcasts a 32-bit pattern, so narrower lanes are repeated in it first.
+lb_emit_simd_splat :: proc(
+	p: ^lbProcedure,
+	elem: lbValue,
+	type: ^Type,
+) -> (
+	lbValue,
+	bool,
+) {
+	lane, ok := lb_simd_integer_lane(type)
+	if !ok || lane == .I64 || elem.is_address do return {}, false
+	if bac.get_node(&p.ir, elem.node).itype == .CInt do return {}, false
+
+	@(static, rodata)
+	PATTERN := #partial [bac.Lane_Type]i64 {
+		.I8  = 0x01010101,
+		.I16 = 0x00010001,
+		.I32 = 1,
+	}
+	word := lb_emit_int_cast_unsigned_bits(p, elem, checker.t_u32)
+	if lane != .I32 {
+		word = lb_emit_binop(p, .Mul, word, lb_const_int(p, checker.t_u32, PATTERN[lane]))
+	}
+	splat := bac.add_un_op(&p.ir, "simd.splat", .Splat, .V128, word.node, lane = .I32)
+	return lb_store_simd_v128(p, lb_retain(p, splat), type), true
+}
+
+// bac's pcmpeq is byte-wide, so only byte lanes map to a single compare.
+lb_emit_simd_lanes_eq :: proc(
+	p: ^lbProcedure,
+	lhs, rhs: lbValue,
+	type: ^Type,
+) -> lbValue {
+	left := lb_load_simd_v128(p, lhs)
+	right := lb_load_simd_v128(p, rhs)
+	equal := bac.add_bin_op(
+		&p.ir,
+		"simd.eq",
+		.Eq,
+		.V128,
+		left,
+		right,
+		lane = .I8,
+	)
+	return lb_store_simd_v128(p, lb_retain(p, equal), type)
+}
+
+lb_emit_simd_extract_bits :: proc(
+	p: ^lbProcedure,
+	vector: lbValue,
+	is_msbs: bool,
+	type: ^Type,
+) -> lbValue {
+	op: bac.Un_Op = .Simd_Extract_Msbs if is_msbs else .Simd_Extract_Lsbs
+	bits := bac.add_un_op(
+		&p.ir,
+		"simd.bits",
+		op,
+		.I32,
+		lb_load_simd_v128(p, vector),
+		lane = .I8,
+	)
+	return lb_emit_conv(p, {lb_retain(p, bits), checker.t_u32, false, nil}, type)
 }
 
 // A wide shift count must be checked before either operand is narrowed.
@@ -1932,6 +1956,10 @@ lb_emit_load_storage :: proc(p: ^lbProcedure, addr: lbAddr) -> lbValue {
 	assert(addr.node != 0 && addr.type != nil)
 	if lb_type_is_address(addr.type) {
 		slot := lb_add_local_generated(p, addr.type, false)
+		if lb_is_simd_v128(addr.type) {
+			lb_copy_simd_v128(p, slot.node, addr.node)
+			return {node = slot.node, type = slot.type, is_address = true}
+		}
 		lb_emit_memcpy(
 			p,
 			{node = slot.node, type = checker.t_rawptr},
@@ -1994,6 +2022,14 @@ lb_emit_store :: proc(p: ^lbProcedure, addr: lbAddr, value: lbValue) {
 	if value.static_value != nil && value.static_value.is_undef {
 		return
 	}
+	if value.static_value != nil && lb_type_is_address(addr.type) {
+		// An all-zero aggregate is a memset, not a copy from zeroed data.
+		image := value.static_value.image
+		if len(image.relocs) == 0 && slice.all_of(image.bytes, 0) {
+			lb_mem_zero_ptr(p, addr, addr.type, u32(checker.type_align_of(addr.type)))
+			return
+		}
+	}
 	if value.node == 0 && value.static_value != nil {
 		value = lb_materialize_static_value(p, value)
 	}
@@ -2008,6 +2044,10 @@ lb_emit_store :: proc(p: ^lbProcedure, addr: lbAddr, value: lbValue) {
 	if value.is_address {
 		assert(lb_type_is_address(addr.type))
 		if addr.node == value.node do return
+		if lb_is_simd_v128(addr.type) {
+			lb_copy_simd_v128(p, addr.node, value.node)
+			return
+		}
 		lb_emit_memmove(
 			p,
 			{node = addr.node, type = checker.t_rawptr},

@@ -24,7 +24,14 @@ main :: proc() {
 
 	manifest: strings.Builder
 	append(&manifest.buf, "kind\tid\tinput\tflags\n")
-	smoke_cases := []string{"empty", "runtime_print_string", "hello"}
+	smoke_cases := []string {
+		"empty",
+		"runtime_print_string",
+		"hello",
+		"byte_lanes_and_powers_of_two",
+		"zero_stores",
+		"rebuild_from_own_fields",
+	}
 	for name in smoke_cases {
 		input := join(root, "odinc2", "corpus", name)
 		if !os.is_file(join(input, "main.odin")) do invalid(input, "missing main.odin")

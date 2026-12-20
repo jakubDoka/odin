@@ -17,6 +17,7 @@ lb_conv_aggregate :: proc(
 
 	if dst.kind == .Type_SimdVector && src.kind != .Type_SimdVector {
 		elem := lb_emit_conv(p, value, dst.SimdVector.elem)
+		if splat, ok := lb_emit_simd_splat(p, elem, type); ok do return splat
 		result := lb_add_local_generated(p, type, false)
 		ptr := lb_addr_get_ptr(p, result)
 		for i in 0 ..< int(dst.SimdVector.count) {

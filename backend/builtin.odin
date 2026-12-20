@@ -271,6 +271,26 @@ lb_build_builtin_len_cap :: proc(
 		v = lb_emit_load_ptr(p, v)
 		t = checker.type_deref(t)
 	}
+	// Nothing runs between the load and reading the length, so the field is read
+	// from the loaded-from storage and the eager aggregate copy is left dead.
+	if addr, ok := lb_load_address(p, v); ok && v.is_address && addr.kind == lbAddr_Default {
+		if checker.are_types_identical(addr.type, v.type) {
+			ptr := lbValue {
+				node = addr.node,
+				type = checker.alloc_type_pointer(v.type),
+			}
+			is_cap := id == .BuiltinProc_cap
+			if checker.is_type_soa_struct(t) {
+				return is_cap ? lb_soa_struct_cap(p, ptr) : lb_soa_struct_len(p, ptr)
+			}
+			if checker.is_type_dynamic_array(t) {
+				return lb_emit_load_ptr(p, lb_emit_struct_ep(p, ptr, 2 if is_cap else 1))
+			}
+			if checker.is_type_fixed_capacity_dynamic_array(t) && !is_cap {
+				return lb_emit_load_ptr(p, lb_emit_struct_ep(p, ptr, 1))
+			}
+		}
+	}
 	if id == .BuiltinProc_cap {
 		if checker.is_type_slice(t) do return lb_slice_len(p, v)
 		if checker.is_type_dynamic_array(t) do return lb_dynamic_array_cap(p, v)

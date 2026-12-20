@@ -82,6 +82,9 @@ reported no build failures, link failures, timeouts, or output mismatches.
 | `empty` — `odinc2/corpus/empty` | Exit 0; both streams empty |
 | `runtime_print_string` — `odinc2/corpus/runtime_print_string` | Exit 0; writes `Hello from runtime.print_string!\n` to stderr |
 | `hello` — `odinc2/corpus/hello` | Exit 0; writes `Hello, world!\n` to stdout |
+| `byte_lanes_and_powers_of_two` — `odinc2/corpus/byte_lanes_and_powers_of_two` | Exit 0; stderr 2,902 bytes |
+| `zero_stores` — `odinc2/corpus/zero_stores` | Exit 0; stderr 50 bytes |
+| `rebuild_from_own_fields` — `odinc2/corpus/rebuild_from_own_fields` | Exit 0; writes `9 12 11315\n` to stderr |
 | `program/arithmetic` | Exit 45; both streams empty |
 | `program/big-gen` | Exit 247; both streams empty |
 | `program/boids` | Exit 127; stdout 260,090 bytes. Redirect stdio: a terminal on stdout selects the interactive infinite loop. |

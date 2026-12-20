@@ -587,6 +587,13 @@ lb_abi_call :: proc(
 		append(&regs, addr.node)
 	}
 
+	Loaded_Arg :: struct {
+		reg:   int,
+		value: lbValue,
+	}
+	loaded := make([dynamic]Loaded_Arg, 0, len(args), p.allocator)
+	stored := make([dynamic]bac.Node_ID, 0, len(args), p.allocator)
+
 	stack_offset := 0
 	for arg, i in ft.args {
 		if arg.kind == .Ignore do continue
@@ -600,8 +607,9 @@ lb_abi_call :: proc(
 			for part in arg.pieces do append(&regs, lb_abi_load_part(p, value, part))
 			continue
 		}
+		loaded_value := value
 		if arg.kind == .Pointer {
-			value = lb_abi_argument_pointer(p, value, arg.type)
+			value = lb_abi_argument_pointer(p, value, arg.type, ft.is_foreign)
 		}
 		if arg.kind == .Stack || arg.spilled {
 			padding, size := lb_abi_stack_slot(value.type, &stack_offset)
@@ -610,9 +618,13 @@ lb_abi_call :: proc(
 			addr := lb_retain(p, bac.add_local_addr(&p.ir, "abi.out", slot))
 			lb_emit_store(p, {node = addr, type = value.type}, value)
 			append(&spills, slot)
+			append(&stored, value.node)
 		} else {
 			if ft.is_foreign && arg.kind == .Scalar {
 				value = lb_abi_extend(p, value)
+			}
+			if arg.kind == .Pointer && !ft.is_foreign && loaded_value.is_address {
+				append(&loaded, Loaded_Arg{len(regs), loaded_value})
 			}
 			append(&regs, value.node)
 		}
@@ -632,6 +644,19 @@ lb_abi_call :: proc(
 			append(&spills, slot)
 		} else {
 			append(&regs, ctx.node)
+		}
+	}
+
+	if !checker.build_context.internal_by_value {
+		if result.node != 0 do append(&stored, result.node)
+		for la in loaded {
+			storage, ok := lb_abi_loaded_storage(p, la.value)
+			if !ok do continue
+			reached := lb_abi_reaches_local(p, stored[:], storage)
+			for node, r in regs[3:] {
+				if r + 3 != la.reg do reached ||= lb_abi_reaches_local(p, {node}, storage)
+			}
+			if !reached do regs[la.reg] = storage
 		}
 	}
 
@@ -721,16 +746,80 @@ lb_abi_argument_pointer :: proc(
 	p: ^lbProcedure,
 	value: lbValue,
 	type: ^Type,
+	is_foreign: bool,
 ) -> lbValue {
 	ptr_type := checker.alloc_type_pointer(type)
 	ptr := lbValue {
 		node = value.node,
 		type = ptr_type,
 	}
-	if value.is_address do return lb_copy_indirect_arg_if_aliased(p, value, ptr)
+	if value.is_address {
+		if is_foreign || checker.build_context.internal_by_value {
+			return lb_copy_indirect_arg_if_aliased(p, value, ptr)
+		}
+		// NOTE(bill): Odin parameters are immutable so the original value can be passed if possible
+		// i.e. `T const &` in C++
+		// A load already owns a private copy, so only other address values are snapshotted.
+		return {node = lb_snapshot_value(p, value).node, type = ptr_type}
+	}
 	addr := lb_abi_local(p, type)
 	lb_emit_store(p, addr, value)
 	return {node = addr.node, type = ptr_type}
+}
+
+// Upstream passes the loaded-from storage itself
+// (lb_aligned_address_from_load_or_generate_local). Loads here copy eagerly at
+// their evaluation point, so the storage only stands in for that copy when it is
+// a local of this procedure and every memory write since the load went to a
+// different local.
+lb_abi_loaded_storage :: proc(
+	p: ^lbProcedure,
+	value: lbValue,
+) -> (
+	bac.Node_ID,
+	bool,
+) {
+	addr, ok := lb_load_address(p, value)
+	if !ok || addr.kind != lbAddr_Default do return 0, false
+	if !checker.are_types_identical(addr.type, value.type) do return 0, false
+	local := lb_abi_local_of(p, addr.node)
+	if local == 0 do return 0, false
+
+	snapshot, _ := bac.base_and_offset(&p.ir, value.node)
+	cursor := lb_current_block(p).mem
+	for _ in 0 ..< 64 {
+		cnode := bac.expand_node(&p.ir, cursor)
+		if cnode.itype != .Store && cnode.itype != .Copy && cnode.itype != .Set {
+			return 0, false
+		}
+		dst, _ := bac.base_and_offset(&p.ir, cnode.inps[2])
+		if dst == snapshot do return addr.node, true
+		written := lb_abi_local_of(p, cnode.inps[2])
+		if written == 0 || written == local do return 0, false
+		cursor = cnode.inps[1]
+	}
+	return 0, false
+}
+
+// Another operand of the call that points into the storage could let the
+// callee observe a write to it while it reads the parameter.
+lb_abi_reaches_local :: proc(
+	p: ^lbProcedure,
+	nodes: []bac.Node_ID,
+	storage: bac.Node_ID,
+) -> bool {
+	local := lb_abi_local_of(p, storage)
+	for node in nodes {
+		if node != 0 && lb_abi_local_of(p, node) == local do return true
+	}
+	return false
+}
+
+lb_abi_local_of :: proc(p: ^lbProcedure, addr: bac.Node_ID) -> bac.Node_ID {
+	base, _ := bac.base_and_offset(&p.ir, addr)
+	bnode := bac.expand_node(&p.ir, base)
+	if bnode.itype != .Local_Addr do return 0
+	return bnode.inps[0]
 }
 
 lb_abi_return :: proc(p: ^lbProcedure, value: lbValue) {
