@@ -91,7 +91,7 @@ populate_check_did_you_mean_objc_entity :: proc(
 		}
 	}
 	for f in t.Struct.fields {
-		if (f.flags & EntityFlag_Using) != 0 && f.type != nil {
+		if (sync.atomic_load(&f.flags) & EntityFlag_Using) != 0 && f.type != nil {
 			if f.type.kind == .Type_Named && f.type.Named.type_name != nil {
 				populate_check_did_you_mean_objc_entity(
 					set,
@@ -190,7 +190,7 @@ entity_from_expr :: proc(expr: ^Ast) -> ^Entity {
 	}
 	#partial switch expr.kind {
 	case .Ast_Ident:
-		return expr.Ident.entity
+		return sync.atomic_load(&expr.Ident.entity)
 	case .Ast_SelectorExpr:
 		return entity_from_expr(expr.SelectorExpr.selector)
 	}
@@ -2485,7 +2485,7 @@ polymorphic_assign_index :: proc(
 }
 
 check_cycle :: proc(c: ^CheckerContext, curr: ^Entity, report: bool) -> bool {
-	if curr.state != EntityState_InProgress {
+	if sync.atomic_load(&curr.state) != EntityState_InProgress {
 		return false
 	}
 	for i in 0 ..< len(c.type_path^) {
@@ -2553,10 +2553,10 @@ resolve_alias_entity :: proc(
 	named_type: ^Type,
 ) -> ^Entity {
 	e := e
-	if e.kind == Entity_Constant && e.state == EntityState_Unresolved {
+	if e.kind == Entity_Constant && sync.atomic_load(&e.state) == EntityState_Unresolved {
 		check_entity_decl(c, e, nil, named_type)
 	}
-	for (e.flags & EntityFlag_Overridden) != 0 && e.aliased_of != nil {
+	for (sync.atomic_load(&e.flags) & EntityFlag_Overridden) != 0 && e.aliased_of != nil {
 		e = e.aliased_of
 	}
 	return e
@@ -2589,14 +2589,14 @@ check_in_progress_type_alias :: proc(c: ^CheckerContext, e: ^Entity) -> ^Type {
 
 // Whether `e` is a column of `#soa[dynamic; N]T` reached through `using` on a value, which is not addressable
 is_soa_inline_column_of_value :: proc(e: ^Entity) -> bool {
-	if e.flags & EntityFlag_Using == 0 || e.using_parent == nil {
+	if sync.atomic_load(&e.flags) & EntityFlag_Using == 0 || e.using_parent == nil {
 		return false
 	}
 	if !is_type_slice(e.type) {
 		return false
 	}
 	parent := e.using_parent
-	if parent.flags & EntityFlag_Value == 0 || is_type_pointer(parent.type) {
+	if sync.atomic_load(&parent.flags) & EntityFlag_Value == 0 || is_type_pointer(parent.type) {
 		return false
 	}
 	soa := base_type(parent.type)
@@ -2615,7 +2615,7 @@ is_soa_element_variable :: proc(e: ^Entity) -> bool {
 		return true
 	}
 	return(
-		e.flags & EntityFlag_SoaPtrField != 0 &&
+		sync.atomic_load(&e.flags) & EntityFlag_SoaPtrField != 0 &&
 		e.Variable.for_loop_parent_type != nil &&
 		is_type_soa_struct(type_deref(e.Variable.for_loop_parent_type)) \
 	)
@@ -2641,7 +2641,7 @@ is_soa_element_operand :: proc(o: ^Operand, expr: ^Ast) -> bool {
 is_soa_split_using_variable :: proc(e: ^Entity) -> bool {
 	parent := e.using_parent
 	return(
-		e.flags & EntityFlag_Using != 0 &&
+		sync.atomic_load(&e.flags) & EntityFlag_Using != 0 &&
 		is_soa_element_variable(parent) &&
 		is_soa_split_selection(
 			type_deref(parent.type),
@@ -2696,10 +2696,10 @@ check_ident :: proc(
 		}
 		return nil
 	}
-	assert(e.flags & EntityFlag_Overridden == 0)
-	if e.parent_proc_decl != nil && e.parent_proc_decl != c.curr_proc_decl {
+	assert(sync.atomic_load(&e.flags) & EntityFlag_Overridden == 0)
+	if sync.atomic_load(&e.parent_proc_decl) != nil && sync.atomic_load(&e.parent_proc_decl) != c.curr_proc_decl {
 		if e.kind == Entity_Variable {
-			if e.flags & EntityFlag_Static == 0 {
+			if sync.atomic_load(&e.flags) & EntityFlag_Static == 0 {
 				error(
 					n,
 					"Nested procedures do not capture its parent's variables: %s",
@@ -2749,7 +2749,7 @@ check_ident :: proc(
 		}
 	}
 	add_entity_use(c, n, e)
-	if e.state == EntityState_Unresolved {
+	if sync.atomic_load(&e.state) == EntityState_Unresolved {
 		check_entity_decl(c, e, nil, named_type)
 	} else {
 		wait_for_entity(e)
@@ -2789,7 +2789,7 @@ check_ident :: proc(
 		}
 		o.mode = Addressing_Constant
 	case Entity_Variable:
-		if e.flags & EntityFlag_CVarArg != 0 && !c.allow_c_vararg_param {
+		if sync.atomic_load(&e.flags) & EntityFlag_CVarArg != 0 && !c.allow_c_vararg_param {
 			begin_error_block()
 			defer end_error_block()
 			error(o.expr, "'#c_vararg' parameter '%s' cannot be used directly", name)
@@ -2806,7 +2806,7 @@ check_ident :: proc(
 			return e
 		}
 		o.mode = Addressing_Variable
-		if e.flags & EntityFlag_Value != 0 {
+		if sync.atomic_load(&e.flags) & EntityFlag_Value != 0 {
 			o.mode = Addressing_Value
 		}
 		if is_soa_inline_column_of_value(e) {
@@ -2829,7 +2829,7 @@ check_ident :: proc(
 		   o.type.kind == Type_Named &&
 		   o.type.Named.type_name.TypeName.is_type_alias {
 			bt := base_type(o.type)
-			if bt == nil && e.state == EntityState_InProgress {
+			if bt == nil && sync.atomic_load(&e.state) == EntityState_InProgress {
 				bt = check_in_progress_type_alias(c, e)
 			}
 			if bt != nil && bt.kind != Type_Struct {
@@ -3984,13 +3984,13 @@ check_unary_expr :: proc(
 				defer gb_string_free(str)
 
 				e := entity_of_node(ue.expr)
-				if e != nil && (e.flags & EntityFlag_Param) != 0 {
+				if e != nil && (sync.atomic_load(&e.flags) & EntityFlag_Param) != 0 {
 					error(
 						op,
 						"Cannot take the pointer address of '%s' which is a procedure parameter",
 						str,
 					)
-				} else if e != nil && (e.flags & EntityFlag_BitFieldField) != 0 {
+				} else if e != nil && (sync.atomic_load(&e.flags) & EntityFlag_BitFieldField) != 0 {
 					error(
 						op,
 						"Cannot take the pointer address of '%s' which is a bit_field's field",
@@ -4015,7 +4015,7 @@ check_unary_expr :: proc(
 						defer end_error_block()
 						error(op, "Cannot take the pointer address of '%s'", str)
 						if e != nil {
-							if (e.flags & EntityFlag_ForValue) != 0 {
+							if (sync.atomic_load(&e.flags) & EntityFlag_ForValue) != 0 {
 								parent_type := type_deref(e.Variable.for_loop_parent_type)
 								if parent_type != nil && is_type_string(parent_type) {
 									error_line(
@@ -4042,7 +4042,7 @@ check_unary_expr :: proc(
 									)
 								}
 							}
-							if (e.flags & EntityFlag_SwitchValue) != 0 {
+							if (sync.atomic_load(&e.flags) & EntityFlag_SwitchValue) != 0 {
 								error_line(
 									"\tSuggestion: Did you want to pass the value to the switch statement by pointer to get addressable semantics?\n",
 								)
@@ -4084,7 +4084,7 @@ check_unary_expr :: proc(
 			e := entity_of_node(ue.expr)
 			if e != nil &&
 			   e.kind == Entity_Variable &&
-			   (e.flags & EntityFlag_SoaPtrField) != 0 &&
+			   (sync.atomic_load(&e.flags) & EntityFlag_SoaPtrField) != 0 &&
 			   e.Variable.for_loop_parent_type != nil {
 				soa_type := type_deref(e.Variable.for_loop_parent_type)
 				if is_type_soa_struct(soa_type) {
@@ -4387,7 +4387,7 @@ check_comparison :: proc(
 	has_error := false
 	if check_is_assignable_to(c, x, y.type) ||
 	   check_is_assignable_to(c, y, x.type) {
-		if x.type.failure || y.type.failure {
+		if sync.atomic_load(&x.type.failure) || sync.atomic_load(&y.type.failure) {
 			// // skip any failures
 			x.mode = Addressing_Value
 			x.type = t_untyped_bool
@@ -7467,8 +7467,8 @@ is_entity_declared_for_selector :: proc(
 				entity.scope == import_scope ||
 				(entity.scope != builtin_pkg.scope &&
 						entity.scope != intrinsics_pkg.scope)
-		} else if (entity.scope.flags & ScopeFlag_Global) == ScopeFlag_Global &&
-		   (import_scope.flags & ScopeFlag_Global) == 0 {
+		} else if (sync.atomic_load(&entity.scope.flags) & ScopeFlag_Global) == ScopeFlag_Global &&
+		   (sync.atomic_load(&import_scope.flags) & ScopeFlag_Global) == 0 {
 			is_declared = false
 		}
 	}
@@ -7797,7 +7797,7 @@ check_selector :: proc(
 			entity = sel.entity
 
 			// NOTE(bill): Add type info needed for fields like 'names'
-			if entity != nil && (entity.flags & EntityFlag_TypeField) != 0 {
+			if entity != nil && (sync.atomic_load(&entity.flags) & EntityFlag_TypeField) != 0 {
 				add_type_info_type(c, operand.type)
 			}
 			if is_type_enum(operand.type) {
@@ -8138,7 +8138,7 @@ check_selector :: proc(
 		if sel.is_bit_field {
 			se.is_bit_field = true
 		}
-		if (entity.flags & EntityFlag_SoaPtrField) != 0 {
+		if (sync.atomic_load(&entity.flags) & EntityFlag_SoaPtrField) != 0 {
 			// NOTE(bill): A column of an #soa array other than `#soa[N]T` is a slice of its `len` elements.
 			// The columns of `#soa[dynamic; N]T` are stored inline, so it must be addressable, as when it is sliced.
 			column := base_type(entity.type)
@@ -8386,7 +8386,7 @@ check_unpack_arguments :: proc(
 			} else if is_variadic {
 				e := lhs_[variadic_index]
 				if e != nil {
-					assert((e.flags & EntityFlag_Ellipsis) != 0)
+					assert((sync.atomic_load(&e.flags) & EntityFlag_Ellipsis) != 0)
 					assert(is_type_slice(e.type))
 					type_hint = e.type.Slice.elem
 				}
@@ -8949,7 +8949,7 @@ check_call_arguments_internal :: proc(
 		show_error: bool,
 	) -> i64 {
 		allow_array_programming := !(e != nil &&
-			(e.flags & EntityFlag_NoBroadcast) != 0)
+			(sync.atomic_load(&e.flags) & EntityFlag_NoBroadcast) != 0)
 		// NOTE(bill): If the parameter type is still polymorphic here, the callee was not instantiated for this call (e.g. a disabled polymorphic proc, whose body is elided).
 		// A polymorphic '$T' gives an untyped argument nothing concrete to convert to, so default it to its own type rather than reporting a nonsense "cannot convert untyped value to '$T'".
 		if show_error &&
@@ -8972,7 +8972,7 @@ check_call_arguments_internal :: proc(
 			allow_array_programming,
 		) {
 			ok := false
-			if e != nil && (e.flags & EntityFlag_AnyInt) != 0 {
+			if e != nil && (sync.atomic_load(&e.flags) & EntityFlag_AnyInt) != 0 {
 				if o.mode != Addressing_Type &&
 				   is_type_integer(param_type) &&
 				   (is_type_integer(o.type) || is_type_enum(o.type)) {
@@ -9017,7 +9017,7 @@ check_call_arguments_internal :: proc(
 			check_assignment(c, o, param_type, "procedure argument")
 		}
 
-		if e != nil && (e.flags & EntityFlag_ConstInput) != 0 {
+		if e != nil && (sync.atomic_load(&e.flags) & EntityFlag_ConstInput) != 0 {
 			if o.mode != Addressing_Constant {
 				if show_error {
 					error(
@@ -9033,7 +9033,7 @@ check_call_arguments_internal :: proc(
 		// an `asm` template's `$` parameter is encoded as an immediate, so only a constant can reach it
 		if e != nil &&
 		   e.kind == Entity_Variable &&
-		   (e.flags & EntityFlag_PolyConst) != 0 {
+		   (sync.atomic_load(&e.flags) & EntityFlag_PolyConst) != 0 {
 			if o.mode != Addressing_Constant {
 				if show_error {
 					str := expr_to_string(o.expr)
@@ -9895,8 +9895,8 @@ check_call_arguments_proc_group :: proc(
 								continue
 							}
 							if are_types_identical(e.type, f.type) {
-								ee := (e.flags & EntityFlag_Ellipsis) != 0
-								fe := (f.flags & EntityFlag_Ellipsis) != 0
+								ee := (sync.atomic_load(&e.flags) & EntityFlag_Ellipsis) != 0
+								fe := (sync.atomic_load(&f.flags) & EntityFlag_Ellipsis) != 0
 								if ee == fe {
 									continue
 								}
@@ -10018,7 +10018,7 @@ check_call_arguments_proc_group :: proc(
 	c.in_proc_group = true
 	for i in 0 ..< len(procs) {
 		p := procs[i]
-		if (p.flags & EntityFlag_Disabled) != 0 {
+		if (sync.atomic_load(&p.flags) & EntityFlag_Disabled) != 0 {
 			continue
 		}
 
@@ -11394,7 +11394,7 @@ check_polymorphic_record_type :: proc(
 					missing_count += 1
 					o.mode = Addressing_Type
 					o.type = e.type
-					o.expr = e.identifier
+					o.expr = sync.atomic_load(&e.identifier)
 				}
 			}
 		}
@@ -11891,7 +11891,7 @@ check_call_expr :: proc(
 		add_entity_use(c, operand.expr, initial_entity)
 		if initial_entity.Procedure.entry_point_only {
 			if c.curr_proc_decl != nil &&
-			   c.curr_proc_decl.entity == c.info.entry_point {
+			   sync.atomic_load(&c.curr_proc_decl.entity) == c.info.entry_point {
 				// Okay
 			} else {
 				error(
@@ -11965,10 +11965,10 @@ check_call_expr :: proc(
 	if pt.kind == Type_Proc &&
 	   pt.Proc.calling_convention == ProcCC_Odin &&
 	   !c.in_procedure_of {
-		if (c.scope.flags & ScopeFlag_ContextDefined) == 0 {
+		if (sync.atomic_load(&c.scope.flags) & ScopeFlag_ContextDefined) == 0 {
 			begin_error_block()
 			defer end_error_block()
-			if (c.scope.flags & ScopeFlag_File) != 0 {
+			if (sync.atomic_load(&c.scope.flags) & ScopeFlag_File) != 0 {
 				error(
 					call,
 					"Procedures requiring a 'context' cannot be called at the global scope",
@@ -13075,7 +13075,7 @@ check_basic_directive_expr :: proc(
 				"#branch_location may only be used within a 'defer' statement",
 			)
 		} else if c.curr_proc_decl != nil {
-			e := c.curr_proc_decl.entity
+			e := sync.atomic_load(&c.curr_proc_decl.entity)
 			if e != nil {
 				assert(e.kind == Entity_Procedure)
 				e.Procedure.uses_branch_location = true
@@ -14067,7 +14067,7 @@ check_for_dynamic_literals :: proc(
 		return false
 	} else if c.curr_proc_decl != nil &&
 	   c.curr_proc_calling_convention != ProcCC_Odin {
-		if c.scope != nil && (c.scope.flags & ScopeFlag_ContextDefined) == 0 {
+		if c.scope != nil && (sync.atomic_load(&c.scope.flags) & ScopeFlag_ContextDefined) == 0 {
 			error(
 				node,
 				"Compound literals of dynamic types require a 'context' to defined",
@@ -16610,7 +16610,7 @@ check_expr_base_internal :: proc(
 				if unparen_expr(c.assignment_lhs_hint) == node {
 					sync.atomic_or(&c.scope.flags, ScopeFlag_ContextDefined)}
 
-				if (c.scope.flags & ScopeFlag_ContextDefined) == 0 {
+				if (sync.atomic_load(&c.scope.flags) & ScopeFlag_ContextDefined) == 0 {
 					error(node, "'context' has not been defined within this scope")
 					// Continue with value
 				}
@@ -16629,7 +16629,7 @@ check_expr_base_internal :: proc(
 		i := &node.Ident
 		check_ident(c, o, node, nil, type_hint, false)
 		{
-			entity := node.Ident.entity
+			entity := sync.atomic_load(&node.Ident.entity)
 			if entity != nil && entity.kind == Entity_Label {
 				name := entity.token.string
 				error(

@@ -1,6 +1,7 @@
 package backend
 
 import "../checker"
+import "core:sync"
 import "../vendored/odin-son/bac"
 import "core:fmt"
 import math_bits "core:math/bits"
@@ -2865,7 +2866,7 @@ lb_build_unary_and :: proc(p: ^lbProcedure, expr: ^checker.Ast) -> lbValue {
 
 	} else if checker.is_type_soa_pointer(tv.type) {
 		e := checker.entity_of_node(ue_expr)
-		if e != nil && (e.flags & checker.EntityFlag_SoaPtrField) != 0 {
+		if e != nil && (sync.atomic_load(&e.flags) & checker.EntityFlag_SoaPtrField) != 0 {
 			// &v in a for-in loop over an #soa container;
 			// the loop already holds the element's lbAddr_SoaVariable;
 			// no bounds check needed, the index is in range by construction
@@ -3722,7 +3723,7 @@ lb_get_soa_split_using_variable :: proc(
 	symbol, has_symbol := lb_lookup_entity_symbol(p.module, parent)
 	if pv == nil &&
 	   !has_symbol &&
-	   parent.flags & checker.EntityFlag_SoaPtrField != 0 {
+	   sync.atomic_load(&parent.flags) & checker.EntityFlag_SoaPtrField != 0 {
 		addr = lb_get_soa_variable_addr(p, parent)
 	} else {
 		ptr: lbValue
@@ -3746,7 +3747,7 @@ lb_get_soa_split_using_variable :: proc(
 lb_get_using_variable :: proc(p: ^lbProcedure, e: ^checker.Entity) -> lbValue {
 	assert(
 		e.kind == checker.Entity_Variable &&
-		e.flags & checker.EntityFlag_Using != 0,
+		sync.atomic_load(&e.flags) & checker.EntityFlag_Using != 0,
 	)
 	interned := checker.entity_interned_name(e)
 	parent := e.using_parent
@@ -3763,7 +3764,7 @@ lb_get_using_variable :: proc(p: ^lbProcedure, e: ^checker.Entity) -> lbValue {
 	is_soa := false
 	if pv == nil &&
 	   !has_symbol &&
-	   parent.flags & checker.EntityFlag_SoaPtrField != 0 {
+	   sync.atomic_load(&parent.flags) & checker.EntityFlag_SoaPtrField != 0 {
 		is_soa = true
 		// NOTE(bill): using SOA value (probably from for-in statement)
 		parent_addr := lb_get_soa_variable_addr(p, parent)
@@ -3792,7 +3793,7 @@ lb_get_using_variable :: proc(p: ^lbProcedure, e: ^checker.Entity) -> lbValue {
 		)
 	}
 	ptr: lbValue
-	if sel.entity.flags & checker.EntityFlag_SoaPtrField != 0 &&
+	if sync.atomic_load(&sel.entity.flags) & checker.EntityFlag_SoaPtrField != 0 &&
 	   checker.is_type_slice(e.type) {
 		ptr = lb_address_from_load_or_generate_local(
 			p,
@@ -3831,13 +3832,13 @@ lb_build_addr_from_entity :: proc(
 	} else if symbol, has_symbol := lb_lookup_entity_symbol(p.module, e); has_symbol {
 		v = lb_emit_symbol_value(p, symbol)
 	} else if e.kind == checker.Entity_Variable &&
-	   e.flags & checker.EntityFlag_Using != 0 {
+	   sync.atomic_load(&e.flags) & checker.EntityFlag_Using != 0 {
 		if checker.is_soa_split_using_variable(e) {
 			return lb_get_soa_split_using_variable(p, e)
 		}
 		// NOTE(bill): Calculate the using variable every time
 		v = lb_get_using_variable(p, e)
-	} else if e.flags & checker.EntityFlag_SoaPtrField != 0 {
+	} else if sync.atomic_load(&e.flags) & checker.EntityFlag_SoaPtrField != 0 {
 		return lb_get_soa_variable_addr(p, e)
 	}
 

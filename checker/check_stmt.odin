@@ -501,7 +501,7 @@ check_assignment_variable :: proc(
 			i := &ident_node.Ident
 			e = scope_lookup(ctx.scope, i.interned, i.hash)
 			if e != nil && e.kind == .Entity_Variable {
-				used = (e.flags & EntityFlag_Used) != 0 // NOTE(bill): Make backup just in case
+				used = (sync.atomic_load(&e.flags) & EntityFlag_Used) != 0 // NOTE(bill): Make backup just in case
 			}
 		}
 	}
@@ -586,10 +586,10 @@ check_assignment_variable :: proc(
 			e = original_e
 		}
 		str := expr_to_string(lhs.expr)
-		if e != nil && (e.flags & EntityFlag_Param) != 0 {
+		if e != nil && (sync.atomic_load(&e.flags) & EntityFlag_Param) != 0 {
 			begin_error_block()
 			defer end_error_block()
-			if (e.flags & EntityFlag_Using) != 0 {
+			if (sync.atomic_load(&e.flags) & EntityFlag_Using) != 0 {
 				error(
 					lhs.expr,
 					"Cannot assign to '%s' which is from a 'using' procedure parameter",
@@ -619,7 +619,7 @@ check_assignment_variable :: proc(
 			begin_error_block()
 			defer end_error_block()
 			error(lhs.expr, "Cannot assign to '%s'", strings.to_string(str))
-			if e != nil && (e.flags & EntityFlag_ForValue) != 0 {
+			if e != nil && (sync.atomic_load(&e.flags) & EntityFlag_ForValue) != 0 {
 				offset := show_error_on_line(e.token.pos, token_pos_end(&e.token))
 				if offset < 0 {
 					if is_type_map(e.type) {
@@ -644,7 +644,7 @@ check_assignment_variable :: proc(
 						e.token.string,
 					)
 				}
-			} else if e != nil && (e.flags & EntityFlag_SwitchValue) != 0 {
+			} else if e != nil && (sync.atomic_load(&e.flags) & EntityFlag_SwitchValue) != 0 {
 				offset := show_error_on_line(e.token.pos, token_pos_end(&e.token))
 				if offset < 0 {
 					error_line(
@@ -1212,7 +1212,7 @@ check_unroll_range_stmt :: proc(
 	}
 
 	for i in 0 ..< entity_count {
-		add_entity(ctx, ctx.scope, entities[i].identifier, entities[i])
+		add_entity(ctx, ctx.scope, sync.atomic_load(&entities[i].identifier), entities[i])
 	}
 
 	// NOTE(bill): Minimize the amount of nesting of an '#unroll for'
@@ -2377,9 +2377,9 @@ check_range_stmt :: proc(ctx: ^CheckerContext, node: ^Ast, mod_flags: u32) {
 	for e in entities {
 		d := decl_info_of_entity(e)
 		assert(d == nil)
-		add_entity(ctx, ctx.scope, e.identifier, e)
+		add_entity(ctx, ctx.scope, sync.atomic_load(&e.identifier), e)
 		d = make_decl_info(ctx.scope, ctx.decl)
-		add_entity_and_decl_info(ctx, e.identifier, e, d)
+		add_entity_and_decl_info(ctx, sync.atomic_load(&e.identifier), e, d)
 	}
 
 	check_stmt(ctx, rs.body, new_flags)
@@ -2398,7 +2398,7 @@ check_value_decl_stmt :: proc(
 		// NOTE(bill): Check `_` declarations
 		for name in vd.names {
 			if is_blank_ident(name) {
-				e := name.Ident.entity
+				e := sync.atomic_load(&name.Ident.entity)
 				d := decl_info_of_entity(e)
 				if d != nil {check_entity_decl(ctx, e, d, nil)}
 			}
@@ -2452,7 +2452,7 @@ check_value_decl_stmt :: proc(
 		sync.atomic_store(&entity.parent_proc_decl, ctx.curr_proc_decl)
 		entities[entity_count] = entity
 		entity_count += 1
-		if name.kind == Ast_Ident {name.Ident.entity = entity}
+		if name.kind == Ast_Ident {sync.atomic_store(&name.Ident.entity, entity)}
 	}
 	if new_name_count == 0 {
 		begin_error_block()
@@ -2499,7 +2499,7 @@ check_value_decl_stmt :: proc(
 	for i in 0 ..< entity_count {
 		e := entities[i]
 		assert(e != nil)
-		if (e.flags & EntityFlag_Visited) != 0 {e.type = t_invalid; continue}
+		if (sync.atomic_load(&e.flags) & EntityFlag_Visited) != 0 {e.type = t_invalid; continue}
 		sync.atomic_or(&e.flags, EntityFlag_Visited)
 		sync.atomic_store(&e.state, EntityState_InProgress)
 		if e.type == nil {e.type = init_type; sync.atomic_store(&e.state, EntityState_Resolved)}
@@ -2566,7 +2566,7 @@ check_value_decl_stmt :: proc(
 			   0 {error(e.token, "A foreign variable declaration cannot have a default value")}
 			init_entity_foreign_library(ctx, e)
 			add_link_name_use(ctx.info, name, e, ctx.decl, LinkNameUse_Variable)
-		} else if (e.flags & EntityFlag_Static) != 0 {
+		} else if (sync.atomic_load(&e.flags) & EntityFlag_Static) != 0 {
 			if len(vd.values) > 0 {
 				if entity_count !=
 				   len(
@@ -2579,7 +2579,7 @@ check_value_decl_stmt :: proc(
 				}
 			}
 		}
-		add_entity(ctx, ctx.scope, e.identifier, e)
+		add_entity(ctx, ctx.scope, sync.atomic_load(&e.identifier), e)
 	}
 	if vd.is_using {
 		token := ast_token(node)
@@ -2614,7 +2614,7 @@ check_value_decl_stmt :: proc(
 							e,
 							f.token,
 							f.type,
-							e.identifier,
+							sync.atomic_load(&e.identifier),
 						)
 						sync.atomic_or(&uvar.flags, sync.atomic_load(&e.flags) & EntityFlag_Value)
 						prev := scope_insert(ctx.scope, uvar)
@@ -3189,7 +3189,7 @@ check_stmt_internal :: proc(ctx: ^CheckerContext, node: ^Ast, flags: u32) {
 				}
 				for lhs in as.lhs {
 					e := entity_of_node(lhs)
-					if e != nil && (e.flags & EntityFlag_Result) != 0 {
+					if e != nil && (sync.atomic_load(&e.flags) & EntityFlag_Result) != 0 {
 						error(
 							lhs,
 							"Assignments to named return values within 'defer' will not affect the value that is returned",

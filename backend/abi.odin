@@ -1,6 +1,7 @@
 package backend
 
 import "../checker"
+import "core:sync"
 import "../vendored/odin-son/bac"
 import "../vendored/odin-son/bac/amd64"
 import "../vendored/odin-son/bac/ssa"
@@ -317,10 +318,10 @@ lb_abi_function_type :: proc(
 	if pt.params != nil {
 		ft.args = make([]lbAbiValue, len(pt.params.Tuple.variables), allocator)
 		for e, i in pt.params.Tuple.variables {
-			if e.kind != .Entity_Variable || (e.flags & checker.EntityFlag_CVarArg) != 0 do continue
+			if e.kind != .Entity_Variable || (sync.atomic_load(&e.flags) & checker.EntityFlag_CVarArg) != 0 do continue
 
 			arg, supported := lb_abi_classify(e.type, ft.is_foreign)
-			if (e.flags & checker.EntityFlag_ByPtr) != 0 ||
+			if (sync.atomic_load(&e.flags) & checker.EntityFlag_ByPtr) != 0 ||
 			   (!ft.is_foreign && arg.kind == .Stack) {
 				arg.kind = .Pointer
 				arg.pieces = {{.I64, 0}}

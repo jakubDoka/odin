@@ -1571,7 +1571,7 @@ lb_emit_union_tag_ptr :: proc(p: ^lbProcedure, u: lbValue) -> lbValue {
 	assert(checker.type_size_of(ut) > 0)
 
 	tag_type := checker.union_tag_type(ut)
-	tag_offset := checker.base_type(ut).Union.variant_block_size
+	tag_offset := sync.atomic_load(&checker.base_type(ut).Union.variant_block_size)
 	ptr := lb_emit_conv(p, u, checker.t_u8_ptr)
 	tag_ptr := lb_emit_ptr_offset(
 		p,
@@ -1687,7 +1687,7 @@ lb_emit_store_union_variant :: proc(
 			lb_mem_zero_ptr_internal(
 				p,
 				{node = parent.node, type = pt},
-				uint(pt.Union.variant_block_size),
+				uint(sync.atomic_load(&pt.Union.variant_block_size)),
 				alignment,
 				false,
 			)
@@ -1713,13 +1713,13 @@ lb_enclosing_proc_decl :: proc(decl: ^checker.DeclInfo) -> ^checker.DeclInfo {
 lb_local_proc_name :: proc(m: ^lbModule, decl: ^checker.DeclInfo) -> string {
 	lb_lock_symbols(m)
 	defer lb_unlock_symbols(m)
-	if cached := decl.proc_.local_proc_name; cached != nil {
+	if cached := sync.atomic_load(&decl.proc_.local_proc_name); cached != nil {
 		return cached^
 	}
 
 	prefix := "_proclit"
 	if enclosing := lb_enclosing_proc_decl(decl); enclosing != nil {
-		pe := enclosing.entity
+		pe := sync.atomic_load(&enclosing.entity)
 		if pe != nil &&
 		   !pe.Procedure.is_anonymous &&
 		   lb_enclosing_proc_decl(enclosing) == nil {
@@ -1731,11 +1731,11 @@ lb_local_proc_name :: proc(m: ^lbModule, decl: ^checker.DeclInfo) -> string {
 
 	context.allocator = m.allocator
 	name: string
-	e := decl.entity
+	e := sync.atomic_load(&decl.entity)
 	if e != nil && !e.Procedure.is_anonymous {
 		// NOTE(bill): parent.name-guid, named by declaration position (and type, for polymorphic instances, which share it)
 		pd_name :=
-			e.Procedure.link_name if e.flags & checker.EntityFlag_CustomLinkName != 0 else e.token.string
+			e.Procedure.link_name if sync.atomic_load(&e.flags) & checker.EntityFlag_CustomLinkName != 0 else e.token.string
 		guid := e.token.pos.offset
 		if decl.proc_.para_poly_original != nil {
 			hash := checker.type_hash_canonical_type(
@@ -1795,8 +1795,9 @@ lb_local_proc_name :: proc(m: ^lbModule, decl: ^checker.DeclInfo) -> string {
 			)
 		}
 	}
-	decl.proc_.local_proc_name = new(string, m.allocator)
-	decl.proc_.local_proc_name^ = name
+	s := new(string, m.allocator)
+	s^ = name
+	sync.atomic_store(&decl.proc_.local_proc_name, s)
 	return name
 }
 
@@ -2013,7 +2014,7 @@ lb_find_ident :: proc(
 	}
 	// NOTE(bill): Bypass the stack copied variable for
 	// direct parameters as there is no need for the direct load
-	if e.flags & checker.EntityFlag_Param != 0 {
+	if sync.atomic_load(&e.flags) & checker.EntityFlag_Param != 0 {
 		if found := checker.map_get(&p.direct_parameters, e); found != nil {
 			return found^
 		}
@@ -2071,9 +2072,9 @@ lb_generate_anonymous_proc_lit :: proc(
 		e.file = checker.thread_safe_get_ast_file_from_id(pos.file_id)
 		e.scope = e.file.scope
 		e.decl_info = pl.decl
-		e.parent_proc_decl = pl.decl.parent
+		sync.atomic_store(&e.parent_proc_decl, pl.decl.parent)
 		e.Procedure.is_anonymous = true
-		e.flags |= checker.EntityFlag_ProcBodyChecked
+		sync.atomic_or(&e.flags, checker.EntityFlag_ProcBodyChecked)
 		sync.atomic_store(&pl.decl.entity, e)
 	}
 	caller := parent if parent != nil else lb_curr_procedure

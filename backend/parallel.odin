@@ -207,8 +207,8 @@ lb_worklist_init :: proc(m: ^lbModule) {
 		task := lb_worklist_task(work, p)
 		if parent := lb_worklist_parent(p); parent != nil {
 			// A local procedure passed to a $ parameter can appear in the initial list.
-			if e := parent.entity; e != nil && e.code_gen_procedure != nil {
-				owner := (^lbProcedure)(e.code_gen_procedure)
+			if e := sync.atomic_load(&parent.entity); e != nil && sync.atomic_load(&e.code_gen_procedure) != nil {
+				owner := (^lbProcedure)(sync.atomic_load(&e.code_gen_procedure))
 				if owner.is_done {
 					append(&tasks, task)
 					continue

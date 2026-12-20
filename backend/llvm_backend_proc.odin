@@ -219,9 +219,9 @@ lb_create_procedure :: proc(
 	lb_lock_symbols(m)
 	defer lb_unlock_symbols(m)
 	name := lb_get_entity_name(m, entity)
-	entity.code_gen_module = cast(^checker.lbModule)m
+	sync.atomic_store(&entity.code_gen_module, cast(^checker.lbModule)m)
 	if p := lb_lookup_procedure(m, name); p != nil {
-		entity.code_gen_procedure = cast(^checker.lbProcedure)p
+		sync.atomic_store(&entity.code_gen_procedure, cast(^checker.lbProcedure)p)
 		lb_add_entity_symbol(m, entity, {p.value.kind, p.value.id, entity.type})
 		if ignore_body || is_foreign || p.body != nil do return p
 	} else if is_foreign && entity.Procedure.foreign_library != nil {
@@ -247,7 +247,7 @@ lb_create_procedure :: proc(
 	if p.is_foreign do m.elf_procs[p.value.id].binding = .Undefined
 	else if p.is_export do m.elf_procs[p.value.id].binding = .Global
 
-	entity.code_gen_procedure = cast(^checker.lbProcedure)p
+	sync.atomic_store(&entity.code_gen_procedure, cast(^checker.lbProcedure)p)
 	lb_add_entity_symbol(m, entity, p.value)
 	return p
 }
@@ -451,7 +451,7 @@ lb_build_nested_proc :: proc(
 	defer lb_unlock_symbols(m)
 
 	if sync.atomic_load_explicit(&e.min_dep_count, .Relaxed) == 0 ||
-	   e.code_gen_procedure != nil {
+	   sync.atomic_load(&e.code_gen_procedure) != nil {
 		// NOTE(bill): Nothing depends upon it so doesn't need to be built
 		// NOTE(tf2spi): Code may already be generated (i.e. loop unrolling), don't regen it
 		return
@@ -463,7 +463,7 @@ lb_build_nested_proc :: proc(
 		// This is an unspecialized polymorphic procedure, skip codegen
 		return
 	}
-	e.code_gen_procedure = cast(^checker.lbProcedure)nested_proc
+	sync.atomic_store(&e.code_gen_procedure, cast(^checker.lbProcedure)nested_proc)
 
 	value := nested_proc.value
 	value.type = nested_proc.type
@@ -1735,7 +1735,7 @@ lb_build_call_expr_internal :: proc(
 	asm_template: ^checker.Entity
 
 	if proc_entity != nil {
-		if (proc_entity.flags & checker.EntityFlag_Disabled) != 0 {
+		if (sync.atomic_load(&proc_entity.flags) & checker.EntityFlag_Disabled) != 0 {
 			assert(tv.type == nil)
 			return {}
 		}

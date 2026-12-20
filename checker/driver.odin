@@ -287,7 +287,7 @@ print_show_unused :: proc(c: ^Checker) {
 		if e.pkg == nil || e.pkg.scope == nil {
 			continue
 		}
-		if (e.pkg.scope.flags & ScopeFlag_Builtin) != 0 {
+		if (sync.atomic_load(&e.pkg.scope.flags) & ScopeFlag_Builtin) != 0 {
 			continue
 		}
 		#partial switch e.kind {
@@ -303,7 +303,7 @@ print_show_unused :: proc(c: ^Checker) {
 		     Entity_AsmTemplate:
 		// Fine
 		}
-		if (e.scope.flags & (ScopeFlag_Pkg | ScopeFlag_File)) == 0 {
+		if (sync.atomic_load(&e.scope.flags) & (ScopeFlag_Pkg | ScopeFlag_File)) == 0 {
 			continue
 		}
 		if len(e.token.string) == 0 {

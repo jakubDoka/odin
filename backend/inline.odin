@@ -29,7 +29,7 @@ lb_inline_proc_metadata :: proc(p: ^lbProcedure) -> (saved: lbInlineProc) {
 	saved.candidate =
 		saved.ccid == amd64.AMD64_SYSTEMV_CC && !checker.base_type(p.type).Proc.c_vararg
 	if e := p.entity; e != nil {
-		if e.flags & checker.EntityFlag_Cold != 0 do saved.candidate = false
+		if sync.atomic_load(&e.flags) & checker.EntityFlag_Cold != 0 do saved.candidate = false
 		// Implicit backend calls do not resolve hints through the call expression.
 		if decl := e.decl_info; decl != nil && decl.proc_lit != nil {
 			assert(decl.proc_lit.kind == checker.Ast_ProcLit)

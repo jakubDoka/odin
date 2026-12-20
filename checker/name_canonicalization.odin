@@ -392,10 +392,10 @@ write_canonical_params :: proc(w: ^TypeWriter, params: ^Type) {
 		type_writer_appendc(w, CANONICAL_TYPE_SEPARATOR)
 		#partial switch v.kind {
 		case Entity_Variable:
-			if (v.flags & EntityFlag_CVarArg) != 0 {
+			if (sync.atomic_load(&v.flags) & EntityFlag_CVarArg) != 0 {
 				type_writer_appendc(w, CANONICAL_PARAM_C_VARARG)
 			}
-			if (v.flags & EntityFlag_Ellipsis) != 0 {
+			if (sync.atomic_load(&v.flags) & EntityFlag_Ellipsis) != 0 {
 				slice := base_type(v.type)
 				type_writer_appendc(w, CANONICAL_PARAM_VARARG)
 				assert(v.type.kind == Type_Slice)
@@ -435,8 +435,8 @@ write_canonical_params :: proc(w: ^TypeWriter, params: ^Type) {
 				}
 				if expr.kind == Ast_ProcLit {
 					parent := expr.ProcLit.decl.parent
-					if parent != nil && parent.entity != nil {
-						write_canonical_entity_name(w, parent.entity)
+					if parent != nil && sync.atomic_load(&parent.entity) != nil {
+						write_canonical_entity_name(w, sync.atomic_load(&parent.entity))
 						type_writer_appendc(w, CANONICAL_NAME_SEPARATOR)
 					}
 				}
@@ -609,7 +609,7 @@ write_canonical_parent_prefix :: proc(w: ^TypeWriter, e: ^Entity) {
 		}
 		interned := entity_interned_name(e)
 		if sync.atomic_load_explicit(&e.parent_proc_decl, .Relaxed) != nil {
-			p := sync.atomic_load_explicit(&e.parent_proc_decl, .Relaxed).entity
+			p := sync.atomic_load(&sync.atomic_load_explicit(&e.parent_proc_decl, .Relaxed).entity)
 			write_canonical_parent_prefix(w, p)
 			type_writer_append(w, raw_data(p.token.string), len(p.token.string))
 			if is_type_polymorphic_or_specialized_proc(proc_entity_full_type(p)) {
@@ -689,7 +689,7 @@ write_canonical_entity_name :: proc(w: ^TypeWriter, e: ^Entity) {
 		} else if (sync.atomic_load(&e.scope.flags) &
 				   (ScopeFlag_File | ScopeFlag_Pkg)) ==
 			   0 ||
-		   (e.flags & EntityFlag_NotExported) != 0 {
+		   (sync.atomic_load(&e.flags) & EntityFlag_NotExported) != 0 {
 			s := e.scope
 			for (sync.atomic_load(&s.flags) & (ScopeFlag_Proc | ScopeFlag_File)) ==
 				    0 &&
@@ -699,8 +699,8 @@ write_canonical_entity_name :: proc(w: ^TypeWriter, e: ^Entity) {
 				}
 				s = s.parent
 			}
-			if s.decl_info != nil && s.decl_info.entity != nil {
-				parent := s.decl_info.entity
+			if s.decl_info != nil && sync.atomic_load(&s.decl_info.entity) != nil {
+				parent := sync.atomic_load(&s.decl_info.entity)
 				write_canonical_parent_prefix(w, parent)
 				if e.scope.index > 0 {
 					write_scope_index_suffix = true
@@ -995,13 +995,13 @@ write_type_to_canonical_string :: proc(w: ^TypeWriter, type: ^Type) {
 			if i > 0 {
 				type_writer_appendc(w, CANONICAL_FIELD_SEPARATOR)
 			}
-			if (f.flags & EntityFlags_IsSubtype) != 0 {
+			if (sync.atomic_load(&f.flags) & EntityFlags_IsSubtype) != 0 {
 				type_writer_appendc(w, "#subtype ")
 			}
-			if (f.flags & EntityFlag_Using) != 0 {
+			if (sync.atomic_load(&f.flags) & EntityFlag_Using) != 0 {
 				type_writer_appendc(w, "using ")
 			}
-			if (f.flags & EntityFlag_SoaSplit) != 0 {
+			if (sync.atomic_load(&f.flags) & EntityFlag_SoaSplit) != 0 {
 				type_writer_appendc(w, "#soa_split ")
 			}
 			type_writer_append(w, raw_data(f.token.string), len(f.token.string))

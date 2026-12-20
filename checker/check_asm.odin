@@ -345,7 +345,7 @@ check_asm_template_body_from_entity :: proc(c: ^CheckerContext, e: ^Entity) {
 			)
 			continue
 		}
-		i.entity = label
+		sync.atomic_store(&i.entity, label)
 	}
 
 	for instruction in at.instructions {
@@ -387,7 +387,7 @@ bind_asm_operand :: proc(
 		found := scope_lookup_current(ate.param_scope, i.interned, i.hash)
 		if found != nil {
 			// A bare parameter operand has an entity but does not emit a semantic use.
-			i.entity = found
+			sync.atomic_store(&i.entity, found)
 			return
 		}
 
@@ -403,7 +403,7 @@ bind_asm_operand :: proc(
 			operand: Operand
 			check_ident(ctx, &operand, expr, nil, nil, false)
 			if found.kind != Entity_Constant {
-				i.entity = found
+				sync.atomic_store(&i.entity, found)
 			}
 		}
 	case Ast_AsmMemoryOperand:

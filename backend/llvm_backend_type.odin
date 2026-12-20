@@ -2,6 +2,7 @@ package backend
 
 import "../checker"
 import "core:fmt"
+import "core:sync"
 
 lb_type_info_record_type :: proc(t: ^Type) -> ^Type {
 	switch t.kind {
@@ -105,9 +106,9 @@ lb_type_info_has_tags :: proc(t: ^Type) -> bool {
 
 lb_type_info_field_flags :: proc(f: ^checker.Entity) -> u8 {
 	flags: u8
-	if f.flags & checker.EntityFlag_Using != 0 do flags |= 1 << 0 // .Using
-	if f.flags & checker.EntityFlag_Subtype != 0 do flags |= 1 << 1 // .Subtype
-	if f.flags & checker.EntityFlag_SoaSplit != 0 do flags |= 1 << 2 // .Soa_Split
+	if sync.atomic_load(&f.flags) & checker.EntityFlag_Using != 0 do flags |= 1 << 0 // .Using
+	if sync.atomic_load(&f.flags) & checker.EntityFlag_Subtype != 0 do flags |= 1 << 1 // .Subtype
+	if sync.atomic_load(&f.flags) & checker.EntityFlag_SoaSplit != 0 do flags |= 1 << 2 // .Soa_Split
 	return flags
 }
 
@@ -257,7 +258,7 @@ lb_write_type_info_record :: proc(
 	variant := checker.t_type_info_variant
 	tag_size := checker.union_tag_size(variant)
 	tag_offset :=
-		(variant.Union.variant_block_size + tag_size - 1) &~ (tag_size - 1)
+		(sync.atomic_load(&variant.Union.variant_block_size) + tag_size - 1) &~ (tag_size - 1)
 	variant_offset := checker.type_offset_of(rec.type, 4)
 	tag := checker.union_variant_index_checked(
 		variant,
@@ -281,9 +282,9 @@ lb_write_type_info_record :: proc(
 		lb_rtti_type(&rec, 2, t.Named.base)
 		if e.pkg != nil do lb_rtti_string(&rec, 3, e.pkg.name)
 		proc_name: string
-		if d := e.parent_proc_decl;
-		   d != nil && d.entity != nil && d.entity.kind == .Entity_Procedure {
-			proc_name = d.entity.token.string
+		if d := sync.atomic_load(&e.parent_proc_decl);
+		   d != nil && sync.atomic_load(&d.entity) != nil && sync.atomic_load(&d.entity).kind == .Entity_Procedure {
+			proc_name = sync.atomic_load(&d.entity).token.string
 		}
 		loc := lb_const_source_code_location_as_global_ptr(
 			m,
@@ -385,7 +386,7 @@ lb_write_type_info_record :: proc(
 			lb_rtti_bits(
 				&rec,
 				2,
-				(t.Union.variant_block_size + tag_size - 1) &~ (tag_size - 1),
+				(sync.atomic_load(&t.Union.variant_block_size) + tag_size - 1) &~ (tag_size - 1),
 			)
 			lb_rtti_type(&rec, 3, checker.union_tag_type(t))
 		}

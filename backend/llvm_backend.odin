@@ -16,7 +16,7 @@ import "core:time"
 lb_add_foreign_library_path :: proc(m: ^lbModule, e: ^checker.Entity) {
 	if e == nil {return}
 	assert(e.kind == checker.Entity_LibraryName)
-	assert(e.flags & checker.EntityFlag_Used != 0)
+	assert(sync.atomic_load(&e.flags) & checker.EntityFlag_Used != 0)
 	sync.mutex_lock(&m.gen.foreign_mutex)
 	defer sync.mutex_unlock(&m.gen.foreign_mutex)
 	if !checker.ptr_set_update(&m.gen.foreign_libraries_set, e) {
@@ -1595,7 +1595,7 @@ lb_global_variable_has_constant_init :: proc(
 // 2443–2575. B5: E3/E6 global data layout and symbol binding.
 lb_create_global_variable :: proc(m: ^lbModule, var: ^lbGlobalVariable) {
 	context.allocator = m.allocator
-	e := var.decl.entity
+	e := sync.atomic_load(&var.decl.entity)
 	is_foreign, is_export := e.Variable.is_foreign, e.Variable.is_export
 	name := lb_get_entity_name(m, e)
 	binding: Elf_Binding = .Local
@@ -1654,7 +1654,7 @@ lb_global_init_procedure_generate_body :: proc(m: ^lbModule, p: ^lbProcedure) {
 	lb_begin_procedure_body(p)
 
 	for var in p.global_variables {
-		lb_init_global_var(m, p, var.decl.entity, var.decl.init_expr, var)
+		lb_init_global_var(m, p, sync.atomic_load(&var.decl.entity), var.decl.init_expr, var)
 
 		next := lb_create_block(p, "global.init")
 		lb_emit_jump(p, next)
@@ -1815,12 +1815,12 @@ lb_create_global_procedures_and_types :: proc(
 		if e.kind != checker.Entity_Procedure {
 			continue
 		}
-		if e.scope.flags & checker.ScopeFlag_File == 0 &&
-		   e.flags & checker.EntityFlag_PolyConstArg == 0 {
+		if sync.atomic_load(&e.scope.flags) & checker.ScopeFlag_File == 0 &&
+		   sync.atomic_load(&e.flags) & checker.EntityFlag_PolyConstArg == 0 {
 			continue
 		}
 		// NOTE(bill): Nothing depends upon it so doesn't need to be built
-		if e.min_dep_count == 0 {
+		if sync.atomic_load(&e.min_dep_count) == 0 {
 			continue
 		}
 		if e.pkg == info.runtime_package && e.Procedure.link_name == "main" {
@@ -2024,7 +2024,7 @@ lb_no_alias_data_pointers :: proc(e: ^checker.Entity) -> u32 {
 	if e.kind != checker.Entity_Variable {
 		return 0
 	}
-	if e.flags & checker.EntityFlag_NoAlias == 0 {
+	if sync.atomic_load(&e.flags) & checker.EntityFlag_NoAlias == 0 {
 		return 0
 	}
 	if !checker.is_type_no_alias_data(e.type) {

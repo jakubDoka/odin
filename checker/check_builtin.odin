@@ -1060,7 +1060,7 @@ check_builtin_c_procedure :: proc(
 			return false
 		}
 		e := entity_of_node(args.expr)
-		if e == nil || (e.flags & EntityFlag_CVarArg) == 0 {
+		if e == nil || (sync.atomic_load(&e.flags) & EntityFlag_CVarArg) == 0 {
 			error(args.expr, "'%s' expected a `#c_vararg` parameter", builtin_name)
 		}
 
@@ -3869,13 +3869,13 @@ check_builtin_procedure_directive :: proc(
 				o: Operand
 				e := check_ident(c, &o, arg, nil, nil, true)
 				if e == nil ||
-				   (e.kind != Entity_Procedure && (e.flags & EntityFlag_Param) == 0) {
+				   (e.kind != Entity_Procedure && (sync.atomic_load(&e.flags) & EntityFlag_Param) == 0) {
 					error(
 						arg,
 						"'#caller_expression' expected a valid earlier parameter name",
 					)
 				}
-				arg.Ident.entity = e
+				sync.atomic_store(&arg.Ident.entity, e)
 			}
 		}
 		operand.type = t_string
@@ -4947,7 +4947,7 @@ check_builtin_procedure :: proc(
 
 	case BuiltinProc_type_info_of:
 		// type_info_of :: proc(Type) -> ^Type_Info
-		if c.scope.flags & ScopeFlag_Global != 0 {
+		if sync.atomic_load(&c.scope.flags) & ScopeFlag_Global != 0 {
 			compiler_error(
 				"'type_info_of' Cannot be declared within the runtime package due to how the internals of the compiler works",
 			)
@@ -4999,7 +4999,7 @@ check_builtin_procedure :: proc(
 
 	case BuiltinProc_typeid_of:
 		// typeid_of :: proc(Type) -> typeid
-		if c.scope.flags & ScopeFlag_Global != 0 {
+		if sync.atomic_load(&c.scope.flags) & ScopeFlag_Global != 0 {
 			compiler_error(
 				"'typeid_of' Cannot be declared within the runtime package due to how the internals of the compiler works",
 			)
@@ -10187,18 +10187,18 @@ check_builtin_procedure :: proc(
 
 		// NOTE(jakubtomsu): forces calculation of variant_block_size
 		type_size_of(u)
-		if u.Union.tag_size == 0 {
+		if sync.atomic_load(&u.Union.tag_size) == 0 {
 			is_maybe_pointer := is_type_union_maybe_pointer(u)
 			assert(is_maybe_pointer)
 		} else {
 			// NOTE(Jeroen): A tag offset of zero is perfectly fine if all members of the union are empty structs.
 			//               What matters is that the tag size is > 0.
-			assert(u.Union.tag_size > 0)
+			assert(sync.atomic_load(&u.Union.tag_size) > 0)
 		}
 
 		operand.mode = Addressing_Constant
 		operand.type = t_untyped_integer
-		operand.value = exact_value_i64(u.Union.variant_block_size)
+		operand.value = exact_value_i64(sync.atomic_load(&u.Union.variant_block_size))
 
 	case BuiltinProc_type_union_base_tag_value:
 		if operand.mode != Addressing_Type {

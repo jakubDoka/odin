@@ -211,7 +211,7 @@ add_deps_from_child_to_parent :: proc(decl: ^DeclInfo) {
 		return
 	}
 	for p := decl.parent;
-	    p != nil && (p.scope.flags & (ScopeFlag_Pkg | ScopeFlag_Global)) == 0;
+	    p != nil && (sync.atomic_load(&p.scope.flags) & (ScopeFlag_Pkg | ScopeFlag_Global)) == 0;
 	    p = p.parent {
 		rw_mutex_shared_lock(&decl.deps_mutex)
 		rw_mutex_lock(&p.deps_mutex)
@@ -281,7 +281,7 @@ override_entity_in_scope :: proc(
 
 	if sync.atomic_load(&original_entity.identifier) != nil &&
 	   sync.atomic_load(&original_entity.identifier).kind == Ast_Ident {
-		sync.atomic_load(&original_entity.identifier).Ident.entity = new_entity
+		sync.atomic_store(&sync.atomic_load(&original_entity.identifier).Ident.entity, new_entity)
 	}
 
 	// IMPORTANT NOTE(bill, 2021-04-10): copy only the variants
@@ -429,7 +429,7 @@ check_proc_decl :: proc(ctx: ^CheckerContext, e: ^Entity, d: ^DeclInfo) {
 		sync.atomic_or(&e.flags, EntityFlag_Init)} else if ac.fini {
 		sync.atomic_or(&e.flags, EntityFlag_Fini)}
 	if build_context.disable_init_fini &&
-	   (e.flags & (EntityFlag_Init | EntityFlag_Fini)) != 0 {
+	   (sync.atomic_load(&e.flags) & (EntityFlag_Init | EntityFlag_Fini)) != 0 {
 		error(
 			e.token,
 			"@(init) and @(fini) have been disabled with '-disable-init-fini'",
@@ -498,7 +498,7 @@ check_proc_decl :: proc(ctx: ^CheckerContext, e: ^Entity, d: ^DeclInfo) {
 			)
 			gb_string_free(s)
 		}
-		if (e.scope.flags & (ScopeFlag_File | ScopeFlag_Pkg)) == 0 {
+		if (sync.atomic_load(&e.scope.flags) & (ScopeFlag_File | ScopeFlag_Pkg)) == 0 {
 			error(
 				e.token,
 				"@(instrumentation_enter) procedures must be declared at the file scope",
@@ -524,7 +524,7 @@ check_proc_decl :: proc(ctx: ^CheckerContext, e: ^Entity, d: ^DeclInfo) {
 			)
 			gb_string_free(s)
 		}
-		if (e.scope.flags & (ScopeFlag_File | ScopeFlag_Pkg)) == 0 {
+		if (sync.atomic_load(&e.scope.flags) & (ScopeFlag_File | ScopeFlag_Pkg)) == 0 {
 			error(
 				e.token,
 				"@(instrumentation_exit) procedures must be declared at the file scope",
@@ -611,7 +611,7 @@ check_proc_decl :: proc(ctx: ^CheckerContext, e: ^Entity, d: ^DeclInfo) {
 		if ac.linkage == "internal" {sync.atomic_or(&e.flags, EntityFlag_CustomLinkage_Internal)} else if ac.linkage ==
 		   "strong" {sync.atomic_or(&e.flags, EntityFlag_CustomLinkage_Strong)} else if ac.linkage == "weak" {sync.atomic_or(&e.flags, EntityFlag_CustomLinkage_Weak)} else if ac.linkage ==
 		   "link_once" {sync.atomic_or(&e.flags, EntityFlag_CustomLinkage_LinkOnce)}
-		if is_foreign && (e.flags & EntityFlag_CustomLinkage_Internal) != 0 {
+		if is_foreign && (sync.atomic_load(&e.flags) & EntityFlag_CustomLinkage_Internal) != 0 {
 			error(
 				e.token,
 				"A foreign procedure may not have an \"internal\" linkage",
@@ -1206,7 +1206,7 @@ check_const_decl :: proc(
 	assert(e.type == nil)
 	assert(e.kind == Entity_Constant)
 	init = unparen_expr(init)
-	if (e.flags & EntityFlag_Visited) != 0 {
+	if (sync.atomic_load(&e.flags) & EntityFlag_Visited) != 0 {
 		e.type = t_invalid
 		return
 	}
@@ -1648,7 +1648,7 @@ check_objc_methods :: proc(
 	// NOTE: Any file of the type's package may add methods to it, but only at file scope.
 	if tn.pkg != e.pkg ||
 	   e.scope == nil ||
-	   (e.scope.flags & (ScopeFlag_File | ScopeFlag_Pkg)) == 0 {
+	   (sync.atomic_load(&e.scope.flags) & (ScopeFlag_File | ScopeFlag_Pkg)) == 0 {
 		error(
 			e.token,
 			"@(objc_name) attribute may only be applied to procedures at file scope within the same package as the type",
@@ -2079,7 +2079,7 @@ check_global_variable_decl :: proc(
 ) {
 	assert(e.type == nil)
 	assert(e.kind == Entity_Variable)
-	if (e.flags & EntityFlag_Visited) != 0 {
+	if (sync.atomic_load(&e.flags) & EntityFlag_Visited) != 0 {
 		e.type = t_invalid
 		return
 	}
@@ -2331,7 +2331,7 @@ check_proc_group_decl :: proc(
 			// NOTE(bill): This invalid overload has already been handled
 			continue
 		}
-		if (p.flags & EntityFlag_Disabled) != 0 {
+		if (sync.atomic_load(&p.flags) & EntityFlag_Disabled) != 0 {
 			continue
 		}
 		name := p.token.string
@@ -2344,7 +2344,7 @@ check_proc_group_decl :: proc(
 			if q.type == nil || q.type == t_invalid || invalid[k] {
 				continue
 			}
-			if (q.flags & EntityFlag_Disabled) != 0 {
+			if (sync.atomic_load(&q.flags) & EntityFlag_Disabled) != 0 {
 				continue
 			}
 			kind := are_proc_types_overload_safe(p.type, q.type)
@@ -2500,7 +2500,7 @@ check_asm_group_decl :: proc(
 			// NOTE(bill): This invalid overload has already been handled
 			continue
 		}
-		if (p.flags & EntityFlag_Disabled) != 0 {
+		if (sync.atomic_load(&p.flags) & EntityFlag_Disabled) != 0 {
 			continue
 		}
 		name := p.token.string
@@ -2514,7 +2514,7 @@ check_asm_group_decl :: proc(
 			}
 			begin_error_block()
 			defer end_error_block()
-			if (q.flags & EntityFlag_Disabled) != 0 {
+			if (sync.atomic_load(&q.flags) & EntityFlag_Disabled) != 0 {
 				continue
 			}
 			kind := are_proc_types_overload_safe(p.type, q.type)
@@ -2607,7 +2607,7 @@ check_entity_decl :: proc(
 		futex_broadcast(&e.checking_thread)
 		return
 	}
-	is_lazy := (e.flags & EntityFlag_Lazy) != 0
+	is_lazy := (sync.atomic_load(&e.flags) & EntityFlag_Lazy) != 0
 	timing_frame := global_entity_timing_begin(e)
 	name := e.token.string
 	end: {
@@ -2628,7 +2628,7 @@ check_entity_decl :: proc(
 			c := ctx^
 			prev_instantiations := global_error_context.instantiations
 			defer global_error_context.instantiations = prev_instantiations
-			if (d.scope.flags & ScopeFlag_File) != 0 {
+			if (sync.atomic_load(&d.scope.flags) & ScopeFlag_File) != 0 {
 				// NOTE(bill): a global is checked in a context of its own file, never in that of whatever needed it first,
 				// which may be in another file or package, or a procedure body (nor is it part of its instantiation).
 				// Only the cycle detection carries over.
@@ -2650,8 +2650,8 @@ check_entity_decl :: proc(
 			c.type_level = 0
 			c.curr_proc_calling_convention = ProcCC_Contextless
 			// NOTE: a file scope's is set from its own file and shared by every thread, see `create_scope_from_file`
-			set_context := (c.scope.flags & ScopeFlag_File) == 0
-			prev_flags := c.scope.flags
+			set_context := (sync.atomic_load(&c.scope.flags) & ScopeFlag_File) == 0
+			prev_flags := sync.atomic_load(&c.scope.flags)
 			defer if set_context {
 				sync.atomic_store(&c.scope.flags, prev_flags)
 			}
@@ -2788,7 +2788,7 @@ check_proc_body :: proc(
 					}
 					gb_string_free(s)
 				}
-				if (e.flags & EntityFlag_Using) == 0 {
+				if (sync.atomic_load(&e.flags) & EntityFlag_Using) == 0 {
 					continue
 				}
 				if is_blank_ident(e.token) {
@@ -2799,7 +2799,7 @@ check_proc_body :: proc(
 					break
 				}
 				is_value :=
-					(e.flags & EntityFlag_Value) != 0 &&
+					(sync.atomic_load(&e.flags) & EntityFlag_Value) != 0 &&
 					!is_type_pointer(e.type) &&
 					!is_type_soa_pointer(e.type)
 				name := e.token.string
@@ -2904,7 +2904,7 @@ check_proc_body :: proc(
 				for name in vd.names {
 					if !is_blank_ident(name) {
 						if name.kind == Ast_Ident {
-							assert(name.Ident.entity != nil)
+							assert(sync.atomic_load(&name.Ident.entity) != nil)
 						}
 					}
 				}

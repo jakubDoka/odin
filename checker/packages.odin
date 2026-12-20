@@ -388,7 +388,7 @@ clone_ast :: proc(node: ^Ast, f: ^AstFile = nil) -> ^Ast {
 
 	case Ast_Invalid:
 	case Ast_Ident:
-		n.Ident.entity = nil
+		sync.atomic_store(&n.Ident.entity, nil)
 	case Ast_Implicit:
 	case Ast_Uninit:
 	case Ast_BasicLit:
@@ -1238,7 +1238,7 @@ ast_basic_directive :: proc(f: ^AstFile, token, name: Token) -> ^Ast {
 	result.BasicDirective.name = name
 	string_interner_insert(name.string)
 	if f != nil && strings.has_prefix(name.string, "load") {
-		f.seen_load_directive_count += 1
+		sync.atomic_add(&f.seen_load_directive_count, 1)
 	}
 	return result
 }
@@ -3931,7 +3931,7 @@ parse_packages :: proc(p: ^Parser, init_filename: string) -> ParseFileError {
 		pkg.is_extra = string_set_exists(&extra_fullpaths, key)
 		delete(key, heap_allocator())
 		for file in pkg.files {
-			p.total_seen_load_directive_count += file.seen_load_directive_count
+			sync.atomic_add(&p.total_seen_load_directive_count, sync.atomic_load(&file.seen_load_directive_count))
 		}
 	}
 

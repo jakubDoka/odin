@@ -358,7 +358,7 @@ is_entity_local_variable :: proc(e: ^Entity) -> bool {
 		   (EntityFlag_ForValue | EntityFlag_SwitchValue | EntityFlag_Static) !=
 	   0 {return false}
 	return(
-		(e.scope.flags &~ ScopeFlag_ContextDefined) == 0 ||
-		(e.scope.flags & ScopeFlag_Proc) != 0 \
+		(sync.atomic_load(&e.scope.flags) &~ ScopeFlag_ContextDefined) == 0 ||
+		(sync.atomic_load(&e.scope.flags) & ScopeFlag_Proc) != 0 \
 	)
 }

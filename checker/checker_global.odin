@@ -486,7 +486,7 @@ force_scope_placeholders :: proc(
 	return found
 }
 check_vet_when_shadowing_entity :: proc(e: ^Entity) {
-	if e == nil || e.scope == nil || (e.scope.flags & ScopeFlag_File) == 0 {
+	if e == nil || e.scope == nil || (sync.atomic_load(&e.scope.flags) & ScopeFlag_File) == 0 {
 		return
 	}
 	name := entity_interned_name(e)
@@ -1034,12 +1034,12 @@ global_graph_walk_entity :: proc(
 	   .Entity_Procedure {global_graph_walk(w, e.Procedure.foreign_library_ident)} else if e.kind == .Entity_Variable {global_graph_walk(w, e.Variable.foreign_library_ident)}
 }
 is_global_graph_node :: proc(e: ^Entity) -> bool {
-	if e.state == .EntityState_Resolved {return false}
+	if sync.atomic_load(&e.state) == .EntityState_Resolved {return false}
 	d := e.decl_info
 	if d == nil ||
 	   e.scope == nil ||
 	   d.scope != e.scope ||
-	   (e.scope.flags & ScopeFlag_File) == 0 {return false}
+	   (sync.atomic_load(&e.scope.flags) & ScopeFlag_File) == 0 {return false}
 	#partial switch e.kind {
 	case .Entity_Constant,
 	     .Entity_TypeName,
@@ -1086,7 +1086,7 @@ global_graph_walk_worker :: proc(data: rawptr) -> int {
 			global_graph_walk_entity(&w, e, d)
 			for r in refs {
 				if r.global_graph_node !=
-				   0 {append(&task.targets, r.global_graph_node - 1)} else if (r.flags & EntityFlag_Lazy) != 0 {append(&task.refs, r)}
+				   0 {append(&task.targets, r.global_graph_node - 1)} else if (sync.atomic_load(&r.flags) & EntityFlag_Lazy) != 0 {append(&task.refs, r)}
 			}
 			n.target_count = i32(len(task.targets)) - n.targets_lo
 			n.ref_count = i32(len(task.refs)) - n.refs_lo
@@ -1134,7 +1134,7 @@ global_graph_fill_worker :: proc(data: rawptr) -> int {
 global_graph_find_nodes_worker :: proc(data: rawptr) -> int {
 	chunk := (^GlobalGraphNodesChunk)(data)
 	for e in chunk.entities {
-		if (e.flags & EntityFlag_Lazy) == 0 && is_global_graph_node(e) {
+		if (sync.atomic_load(&e.flags) & EntityFlag_Lazy) == 0 && is_global_graph_node(e) {
 			append(&chunk.nodes, e)
 		}
 	}
@@ -1250,7 +1250,7 @@ build_global_groups :: proc(c: ^Checker, g: ^GlobalGroupGraph) {
 	ref_node :: proc(g: ^GlobalGroupGraph, r: ^Entity) -> i32 {
 		if r.global_graph_node != 0 {
 			return r.global_graph_node - 1
-		} else if (r.flags & EntityFlag_Lazy) != 0 && is_global_graph_node(r) {
+		} else if (sync.atomic_load(&r.flags) & EntityFlag_Lazy) != 0 && is_global_graph_node(r) {
 			return global_graph_add_node(g, r)
 		}
 		return -1
@@ -1444,7 +1444,7 @@ check_global_group :: proc(c: ^Checker, g: ^GlobalGroupGraph, gi: i32) {
 	global_group_context.group = group
 	for k in 0 ..< group.count {
 		e := g.nodes[members[k]]
-		if (e.flags & EntityFlag_Lazy) != 0 {
+		if (sync.atomic_load(&e.flags) & EntityFlag_Lazy) != 0 {
 			// NOTE: only checked when something uses it; the group orders it after what it names
 			continue
 		}

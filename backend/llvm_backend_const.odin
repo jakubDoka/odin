@@ -551,7 +551,7 @@ lb_write_exact :: proc(
 		lb_write_exact(m, image, offset, variant, value, cc)
 		if size := checker.union_tag_size(t); size != 0 {
 			tag := checker.union_variant_index_checked(t, variant)
-			tag_offset := (t.Union.variant_block_size + size - 1) &~ (size - 1)
+			tag_offset := (sync.atomic_load(&t.Union.variant_block_size) + size - 1) &~ (size - 1)
 			lb_data_write_bits(image, offset + int(tag_offset), int(size), u128(tag))
 		}
 		return

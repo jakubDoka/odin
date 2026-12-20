@@ -1,6 +1,7 @@
 package backend
 
 import "../checker"
+import "core:sync"
 import "../vendored/odin-son/bac"
 import "core:fmt"
 import "core:strings"
@@ -27,9 +28,9 @@ lb_register_module_globals :: proc(m: ^lbModule) {
 	assert(len(m.global_variables) == 0)
 	info := m.info
 	for decl in info.variable_init_order {
-		e := decl.entity
+		e := sync.atomic_load(&decl.entity)
 		assert(e.kind == .Entity_Variable)
-		if e.scope.flags & checker.ScopeFlag_File == 0 || e.min_dep_count == 0 do continue
+		if sync.atomic_load(&e.scope.flags) & checker.ScopeFlag_File == 0 || sync.atomic_load(&e.min_dep_count) == 0 do continue
 		register(m, decl)
 	}
 
@@ -52,7 +53,7 @@ lb_register_module_globals :: proc(m: ^lbModule) {
 	}
 
 	register :: proc(m: ^lbModule, decl: ^checker.DeclInfo) {
-		if checker.map_get(&m.values, decl.entity) != nil do return
+		if checker.map_get(&m.values, sync.atomic_load(&decl.entity)) != nil do return
 		var := new(lbGlobalVariable, m.allocator)
 		var.decl = decl
 		lb_create_global_variable(m, var)
@@ -63,7 +64,7 @@ lb_register_module_globals :: proc(m: ^lbModule) {
 lb_initialize_module_data :: proc(m: ^lbModule) {
 	for var in m.global_variables {
 		decl := var.decl
-		e := decl.entity
+		e := sync.atomic_load(&decl.entity)
 		if e.Variable.is_foreign || decl.init_expr == nil {
 			var.is_initialized = true
 			continue

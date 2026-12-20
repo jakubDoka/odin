@@ -232,8 +232,8 @@ import_graph_node_cmp :: proc(data: ^^ImportGraphNode, i: int, j: int) -> i32 {
 	y := data[j]
 	assert(x != y)
 	assert(x.scope != y.scope)
-	xg := (x.scope.flags & ScopeFlag_Global) != 0
-	yg := (y.scope.flags & ScopeFlag_Global) != 0
+	xg := (sync.atomic_load(&x.scope.flags) & ScopeFlag_Global) != 0
+	yg := (sync.atomic_load(&y.scope.flags) & ScopeFlag_Global) != 0
 	if xg != yg {return xg ? -1 : +1}
 	if x.dep_count < y.dep_count {return -1}
 	if x.dep_count > y.dep_count {return +1}
@@ -323,7 +323,7 @@ create_scope :: proc(info: ^CheckerInfo, parent: ^Scope) -> ^Scope {
 		}
 	}
 	if parent != nil &&
-	   (parent.flags & ScopeFlag_ContextDefined) !=
+	   (sync.atomic_load(&parent.flags) & ScopeFlag_ContextDefined) !=
 		   0 {sync.atomic_or(&s.flags, ScopeFlag_ContextDefined)}
 	return s
 }
@@ -367,7 +367,7 @@ create_scope_from_package :: proc(
 	if pkg.fullpath == c.checker.parser.init_fullpath ||
 	   pkg.kind == Package_Init {sync.atomic_or(&s.flags, ScopeFlag_Init)}
 	if pkg.kind == Package_Runtime {sync.atomic_or(&s.flags, ScopeFlag_Global)}
-	if (s.flags & (ScopeFlag_Init | ScopeFlag_Global)) !=
+	if (sync.atomic_load(&s.flags) & (ScopeFlag_Init | ScopeFlag_Global)) !=
 	   0 {sync.atomic_or(&s.flags, ScopeFlag_HasBeenImported)}
 	sync.atomic_or(&s.flags, ScopeFlag_ContextDefined)
 	return s
@@ -940,10 +940,10 @@ check_scope_usage_internal :: proc(
 		if vet_unused && check_vet_unused(c, e, &ve_unused) {
 			is_unused = true
 		} else if vet_unused_procedures && e.kind == Entity_Procedure {
-			if (e.flags & EntityFlag_Used) != 0 {is_unused = false
-			} else if (e.flags & EntityFlag_Require) != 0 {is_unused = false
-			} else if (e.flags & EntityFlag_Init) != 0 {is_unused = false
-			} else if (e.flags & EntityFlag_Fini) != 0 {is_unused = false
+			if (sync.atomic_load(&e.flags) & EntityFlag_Used) != 0 {is_unused = false
+			} else if (sync.atomic_load(&e.flags) & EntityFlag_Require) != 0 {is_unused = false
+			} else if (sync.atomic_load(&e.flags) & EntityFlag_Init) != 0 {is_unused = false
+			} else if (sync.atomic_load(&e.flags) & EntityFlag_Fini) != 0 {is_unused = false
 			} else if e.Procedure.is_export {is_unused = false
 			} else if e.pkg != nil &&
 			   e.pkg.kind == Package_Init &&
@@ -959,23 +959,23 @@ check_scope_usage_internal :: proc(
 		} else if is_unused {append(&vetted_entities, ve_unused)
 		} else if is_shadowed {append(&vetted_entities, ve_shadowed)
 		} else if e.kind == Entity_Variable &&
-		   ((e.flags &
+		   ((sync.atomic_load(&e.flags) &
 						   (EntityFlag_Param |
 								   EntityFlag_Using |
 								   EntityFlag_Static |
 								   EntityFlag_Field)) ==
 					   0 ||
-				   (e.flags & EntityFlag_Result) != 0) &&
+				   (sync.atomic_load(&e.flags) & EntityFlag_Result) != 0) &&
 		   !e.Variable.is_global {
 			sz := type_size_of(e.type)
 			// TODO(bill): When is a good size warn?
 			// Is >256 KiB good enough?
 			if sz > 1 << 18 {
 				is_ref := false
-				if (e.flags & EntityFlag_ForValue) !=
+				if (sync.atomic_load(&e.flags) & EntityFlag_ForValue) !=
 				   0 {is_ref = type_deref(e.Variable.for_loop_parent_type) != nil
-				} else if (e.flags & EntityFlag_SwitchValue) !=
-				   0 {is_ref = (e.flags & EntityFlag_Value) == 0}
+				} else if (sync.atomic_load(&e.flags) & EntityFlag_SwitchValue) !=
+				   0 {is_ref = (sync.atomic_load(&e.flags) & EntityFlag_Value) == 0}
 				if !is_ref {
 					type_str := type_to_string(e.type)
 					warning(
@@ -1019,7 +1019,7 @@ check_scope_usage_internal :: proc(
 					   0 {error(e.token, "'%s' declared but not used", name)}
 			case VettedEntity_Shadowed:
 				if (vet_flags & (VetFlag_Shadowing | VetFlag_Using)) != 0 &&
-				   (e.flags & EntityFlag_Using) !=
+				   (sync.atomic_load(&e.flags) & EntityFlag_Using) !=
 					   0 {error(e.token, "Declaration of '%s' from 'using' shadows declaration at line %d", name, other.token.pos.line)
 				} else if (vet_flags & VetFlag_Shadowing) !=
 				   0 {error(e.token, "Declaration of '%s' shadows declaration at line %d", name, other.token.pos.line)}
@@ -1083,8 +1083,8 @@ check_scope_usage_internal :: proc(
 // gb_internal void check_scope_usage(Checker *c, Scope *scope, u64 vet_flags)
 check_scope_usage :: proc(c: ^Checker, scope: ^Scope, vet_flags: u64) {
 	check_scope_usage_internal(c, scope, vet_flags, false)
-	for child := scope.head_child; child != nil; child = child.next {
-		if (child.flags & (ScopeFlag_Proc | ScopeFlag_Type | ScopeFlag_File)) !=
+	for child := sync.atomic_load(&scope.head_child); child != nil; child = sync.atomic_load(&child.next) {
+		if (sync.atomic_load(&child.flags) & (ScopeFlag_Proc | ScopeFlag_Type | ScopeFlag_File)) !=
 		   0 {
 			// Ignore these
 		} else {check_scope_usage(c, child, vet_flags)}
@@ -1248,18 +1248,18 @@ runtime_default_hasher_fixed_name :: proc(info: ^CheckerInfo) -> cstring {
 // gb_internal void add_declaration_dependency(CheckerContext *c, Entity *e)
 add_declaration_dependency :: proc(c: ^CheckerContext, e: ^Entity) {
 	if e == nil {return}
-	if (e.flags & EntityFlag_Disabled) != 0 {
+	if (sync.atomic_load(&e.flags) & EntityFlag_Disabled) != 0 {
 		// ignore the dependencies if it has been `@(disabled=true)`
 		return
 	}
 	if e.decl_info == nil &&
 	   e.scope != nil &&
-	   (e.scope.flags & (ScopeFlag_File | ScopeFlag_Pkg | ScopeFlag_Global)) ==
+	   (sync.atomic_load(&e.scope.flags) & (ScopeFlag_File | ScopeFlag_Pkg | ScopeFlag_Global)) ==
 		   0 {
 		// NOTE(bill): local variables, constants, or labels (most of what are used) has no declaration and thus depends on nothing
 		#partial switch e.kind {
 		case Entity_Variable:
-			if (e.flags & EntityFlag_Static) != 0 {break}
+			if (sync.atomic_load(&e.flags) & EntityFlag_Static) != 0 {break}
 			if e.Variable.is_global ||
 			   len(e.Variable.thread_local_model) != 0 {break}
 			if !e.Variable.is_foreign { 	// as its library is needed
@@ -2389,8 +2389,8 @@ entity_of_node :: proc(expr: ^Ast) -> ^Entity {
 		#partial switch expr.kind {
 		case Ast_Ident:
 			ident := &expr.Ident
-			e := ident.entity
-			if e != nil && (e.flags & EntityFlag_Overridden) != 0 {
+			e := sync.atomic_load(&ident.entity)
+			if e != nil && (sync.atomic_load(&e.flags) & EntityFlag_Overridden) != 0 {
 				// GB_PANIC("use of an overriden entity: %.*s", LIT(e->token.string));
 			}
 			return e
@@ -2775,7 +2775,7 @@ add_entity_flags_from_file :: proc(
 ) {
 	if c.file != nil &&
 	   (c.file.flags & AstFile_IsLazy) != 0 &&
-	   (scope.flags & ScopeFlag_File) != 0 {
+	   (sync.atomic_load(&scope.flags) & ScopeFlag_File) != 0 {
 		pkg := c.file.pkg
 		if pkg.kind == Package_Init &&
 		   e.kind == Entity_Procedure &&
@@ -3009,7 +3009,7 @@ add_entity_and_decl_info :: proc(
 	}
 	if e.scope != nil {
 		scope := e.scope
-		if (scope.flags & ScopeFlag_File) != 0 &&
+		if (sync.atomic_load(&scope.flags) & ScopeFlag_File) != 0 &&
 		   is_entity_kind_exported(e.kind) &&
 		   is_exported {
 			pkg := scope.file.pkg
@@ -3101,7 +3101,7 @@ check_procedure_later_ProcInfo :: proc(c: ^Checker, info: ^ProcInfo) {
 	assert(info != nil)
 	assert(info.decl != nil)
 	if sync.atomic_load(&global_after_checking_procedure_bodies) {
-		e := info.decl.entity
+		e := sync.atomic_load(&info.decl.entity)
 		type_string := type_to_string(e.type)
 		if build_context.show_debug_messages {
 			mutex_lock(&debugf_mutex)
@@ -3412,7 +3412,7 @@ add_dependency_to_set :: proc(c: ^Checker, entity: ^Entity) {
 				fl := e.Procedure.foreign_library
 				if fl != nil {
 					fmt.assertf(
-						fl.kind == Entity_LibraryName && (fl.flags & EntityFlag_Used) != 0,
+						fl.kind == Entity_LibraryName && (sync.atomic_load(&fl.flags) & EntityFlag_Used) != 0,
 						"%s",
 						entity.token.string,
 					)
@@ -3424,7 +3424,7 @@ add_dependency_to_set :: proc(c: ^Checker, entity: ^Entity) {
 				fl := e.Variable.foreign_library
 				if fl != nil {
 					fmt.assertf(
-						fl.kind == Entity_LibraryName && (fl.flags & EntityFlag_Used) != 0,
+						fl.kind == Entity_LibraryName && (sync.atomic_load(&fl.flags) & EntityFlag_Used) != 0,
 						"%s",
 						entity.token.string,
 					)
@@ -3502,7 +3502,7 @@ add_dependency_to_set_worker :: proc(data: rawptr) -> int {
 			}
 			if fl != nil {
 				fmt.assertf(
-					fl.kind == Entity_LibraryName && (fl.flags & EntityFlag_Used) != 0,
+					fl.kind == Entity_LibraryName && (sync.atomic_load(&fl.flags) & EntityFlag_Used) != 0,
 					"%s",
 					entity.token.string,
 				)
@@ -3567,7 +3567,7 @@ collect_testing_procedures_of_package :: proc(c: ^Checker, pkg: ^AstPackage) {
 		if e.kind != Entity_Procedure {
 			continue
 		}
-		if e.flags & EntityFlag_Test == 0 {
+		if sync.atomic_load(&e.flags) & EntityFlag_Test == 0 {
 			continue
 		}
 
@@ -3605,7 +3605,7 @@ add_definitions_to_set_worker :: proc(data: rawptr) -> int {
 				add_dependency_to_set_threaded(c, e)
 			}
 		} else if e.kind == Entity_Procedure {
-			if e.Procedure.is_export && e.flags & EntityFlag_Overridden == 0 {
+			if e.Procedure.is_export && sync.atomic_load(&e.flags) & EntityFlag_Overridden == 0 {
 				add_dependency_to_set_threaded(c, e)
 			}
 		} else if e.kind == Entity_Variable {
@@ -3637,16 +3637,16 @@ generate_minimum_dependency_set_internal :: proc(c: ^Checker, start: ^Entity) {
 		case Entity_Variable:
 			if e.Variable.is_export {
 				add_to_set(c, e)
-			} else if e.flags & EntityFlag_Require != 0 {
+			} else if sync.atomic_load(&e.flags) & EntityFlag_Require != 0 {
 				add_to_set(c, e)
 			}
 		case Entity_Procedure:
-			if e.Procedure.is_export && e.flags & EntityFlag_Overridden == 0 {
+			if e.Procedure.is_export && sync.atomic_load(&e.flags) & EntityFlag_Overridden == 0 {
 				add_to_set(c, e)
-			} else if e.flags & EntityFlag_Require != 0 {
+			} else if sync.atomic_load(&e.flags) & EntityFlag_Require != 0 {
 				add_to_set(c, e)
 			}
-			if e.flags & EntityFlag_Init != 0 {
+			if sync.atomic_load(&e.flags) & EntityFlag_Init != 0 {
 				t := base_type(e.type)
 				assert(t.kind == Type_Proc)
 				is_init := true
@@ -3674,14 +3674,14 @@ generate_minimum_dependency_set_internal :: proc(c: ^Checker, start: ^Entity) {
 						)
 					}
 				}
-				if e.scope.flags & (ScopeFlag_File | ScopeFlag_Pkg) == 0 {
+				if sync.atomic_load(&e.scope.flags) & (ScopeFlag_File | ScopeFlag_Pkg) == 0 {
 					error(
 						e.token,
 						"@(init) procedures must be declared at the file scope",
 					)
 					is_init = false
 				}
-				if e.flags & EntityFlag_Disabled != 0 {
+				if sync.atomic_load(&e.flags) & EntityFlag_Disabled != 0 {
 					warning(
 						e.token,
 						"This @(init) procedure is disabled; you must call it manually",
@@ -3698,7 +3698,7 @@ generate_minimum_dependency_set_internal :: proc(c: ^Checker, start: ^Entity) {
 					add_to_set(c, e)
 					append(&c.info.init_procedures, e)
 				}
-			} else if e.flags & EntityFlag_Fini != 0 {
+			} else if sync.atomic_load(&e.flags) & EntityFlag_Fini != 0 {
 				t := base_type(e.type)
 				assert(t.kind == Type_Proc)
 				is_fini := true
@@ -3726,7 +3726,7 @@ generate_minimum_dependency_set_internal :: proc(c: ^Checker, start: ^Entity) {
 						)
 					}
 				}
-				if e.scope.flags & (ScopeFlag_File | ScopeFlag_Pkg) == 0 {
+				if sync.atomic_load(&e.scope.flags) & (ScopeFlag_File | ScopeFlag_Pkg) == 0 {
 					error(
 						e.token,
 						"@(fini) procedures must be declared at the file scope",
@@ -4442,7 +4442,7 @@ init_core_type_info :: proc(c: ^Checker) {
 		wait_for_struct_fields(rec)
 		assert(len(rec.Struct.fields) >= 1)
 		header := rec.Struct.fields[0]
-		is_using := (header.flags & EntityFlag_Using) != 0
+		is_using := (sync.atomic_load(&header.flags) & EntityFlag_Using) != 0
 		if !is_using {
 			variant_name := type_to_string(variant_types[i])
 			defer gb_string_free(variant_name)
@@ -4776,7 +4776,7 @@ proc_decl_attribute :: proc(
 			error(value, "Expected no value for '%s'", name)
 		}
 		if c.decl != nil &&
-		   (c.decl.scope.flags & (ScopeFlag_File | ScopeFlag_Pkg)) == 0 {
+		   (sync.atomic_load(&c.decl.scope.flags) & (ScopeFlag_File | ScopeFlag_Pkg)) == 0 {
 			error(elem, "@(test) procedures must be declared at the file scope")
 			return true
 		}
@@ -5712,14 +5712,14 @@ check_decl_attributes :: proc(
 	is_runtime := false
 	if c.scope != nil &&
 	   c.scope.file != nil &&
-	   (c.scope.flags & ScopeFlag_File) != 0 &&
+	   (sync.atomic_load(&c.scope.flags) & ScopeFlag_File) != 0 &&
 	   c.scope.file.pkg != nil &&
 	   c.scope.file.pkg.kind == Package_Runtime {
 		is_runtime = true
 	} else if c.scope != nil &&
 	   c.scope.parent != nil &&
-	   (c.scope.flags & ScopeFlag_Proc) != 0 &&
-	   (c.scope.parent.flags & ScopeFlag_File) != 0 &&
+	   (sync.atomic_load(&c.scope.flags) & ScopeFlag_Proc) != 0 &&
+	   (sync.atomic_load(&c.scope.parent.flags) & ScopeFlag_File) != 0 &&
 	   c.scope.parent.file.pkg != nil &&
 	   c.scope.parent.file.pkg.kind == Package_Runtime {
 		is_runtime = true
@@ -5920,7 +5920,7 @@ check_builtin_attributes :: proc(
 	case:
 		return
 	}
-	if !((ctx.scope.flags & ScopeFlag_File) != 0 &&
+	if !((sync.atomic_load(&ctx.scope.flags) & ScopeFlag_File) != 0 &&
 		   ctx.scope.file.pkg.kind == Package_Runtime) {
 		return
 	}
@@ -6130,7 +6130,7 @@ check_collect_value_decl :: proc(c: ^CheckerContext, decl: ^Ast) {
 			d.decl_node = decl
 			d.comment = vd.comment
 			d.docs = vd.docs
-			d.entity = e
+			sync.atomic_store(&d.entity, e)
 			d.type_expr = vd.type
 			d.init_expr = init_expr
 			d.attributes = vd.attributes
@@ -6483,7 +6483,7 @@ correct_type_aliases_in_package :: proc(c: ^CheckerContext, pkg: ^AstPackage) {
 // gb_internal void check_collect_entities(CheckerContext *c, Slice<Ast *> const &nodes)
 check_collect_entities :: proc(c: ^CheckerContext, nodes: []^Ast) {
 	curr_file: ^AstFile
-	if c.scope.flags & ScopeFlag_File != 0 {
+	if sync.atomic_load(&c.scope.flags) & ScopeFlag_File != 0 {
 		curr_file = c.scope.file
 		assert(curr_file != nil)
 	}
@@ -6508,7 +6508,7 @@ check_collect_entities :: proc(c: ^CheckerContext, nodes: []^Ast) {
 			append(&curr_file.delayed_decls_queues[AstDelayQueue_Import], decl)
 		case .Ast_ForeignImportDecl:
 			fl := &decl.ForeignImportDecl
-			if c.scope.flags & ScopeFlag_File == 0 {
+			if sync.atomic_load(&c.scope.flags) & ScopeFlag_File == 0 {
 				error(
 					decl,
 					"%s declarations are only allowed in the file scope",
@@ -6524,7 +6524,7 @@ check_collect_entities :: proc(c: ^CheckerContext, nodes: []^Ast) {
 				check_add_foreign_block_decl(c, decl)
 			}
 		case:
-			if c.scope.flags & ScopeFlag_File != 0 {
+			if sync.atomic_load(&c.scope.flags) & ScopeFlag_File != 0 {
 				error(decl, "Only declarations are allowed at file scope")
 			}
 		}
@@ -6563,7 +6563,7 @@ check_single_global_entity :: proc(
 	untyped: ^UntypedExprInfoMap = nil,
 ) {
 	assert(e != nil)
-	if e.state == .EntityState_Resolved {
+	if sync.atomic_load(&e.state) == .EntityState_Resolved {
 		// NOTE: also an alias already overridden by what it aliases, which may have no `DeclInfo`
 		return
 	}
@@ -6572,7 +6572,7 @@ check_single_global_entity :: proc(
 		return
 	}
 	ctx := create_checker_context(c)
-	assert(d.scope.flags & ScopeFlag_File != 0)
+	assert(sync.atomic_load(&d.scope.flags) & ScopeFlag_File != 0)
 	file := d.scope.file
 	add_curr_ast_file(ctx, file)
 	pkg := file.pkg
@@ -6815,7 +6815,7 @@ check_add_import_decl :: proc(ctx: ^CheckerContext, decl: ^Ast) {
 	id := &decl.ImportDecl
 	token := id.relpath
 	parent_scope := ctx.scope
-	assert(parent_scope.flags & ScopeFlag_File != 0)
+	assert(sync.atomic_load(&parent_scope.flags) & ScopeFlag_File != 0)
 	pkgs := &ctx.checker.info.packages
 	scope: ^Scope
 	force_use := false
@@ -6839,7 +6839,7 @@ check_add_import_decl :: proc(ctx: ^CheckerContext, decl: ^Ast) {
 			scope = pkg.scope
 		}
 	}
-	assert(scope.flags & ScopeFlag_Pkg != 0)
+	assert(sync.atomic_load(&scope.flags) & ScopeFlag_Pkg != 0)
 	name_path := id.spelled_path if len(id.spelled_path) > 0 else id.fullpath
 	last := path_last_element_spelled(name_path)
 	if last == "." || last == ".." {
@@ -7091,7 +7091,7 @@ check_add_foreign_import_decl :: proc(ctx: ^CheckerContext, decl: ^Ast) {
 	assert(decl.kind == Ast_ForeignImportDecl)
 	fl := &decl.ForeignImportDecl
 	parent_scope := ctx.scope
-	assert(parent_scope.flags & ScopeFlag_File != 0)
+	assert(sync.atomic_load(&parent_scope.flags) & ScopeFlag_File != 0)
 	library_name := fl.library_name.string
 	if len(library_name) == 0 && len(fl.fullpaths) != 0 {
 		fullpath := fl.fullpaths[0]
@@ -7647,7 +7647,7 @@ calculate_global_init_order_worker :: proc(data: rawptr) -> int {
 		fmt.printf("Variable Initialization Order:\n")
 		for i in 0 ..< len(info.variable_init_order) {
 			d := info.variable_init_order[i]
-			e := d.entity
+			e := sync.atomic_load(&d.entity)
 			fmt.printf("\t'%s' %d\n", e.token.string, u64(e.order_in_src))
 		}
 		fmt.printf("\n")
@@ -7781,7 +7781,7 @@ check_proc_info :: proc(
 		return false
 	}
 	defer mutex_unlock(&pi.decl.proc_.proc_checked_mutex)
-	e := pi.decl.entity
+	e := sync.atomic_load(&pi.decl.entity)
 	#partial switch sync.atomic_load(&pi.decl.proc_.proc_checked_state) {
 	case ProcCheckedState_InProgress:
 		if e != nil {
@@ -7790,7 +7790,7 @@ check_proc_info :: proc(
 		return false
 	case ProcCheckedState_Checked:
 		if e != nil {
-			assert((e.flags & EntityFlag_ProcBodyChecked) != 0)
+			assert((sync.atomic_load(&e.flags) & EntityFlag_ProcBodyChecked) != 0)
 		}
 		return true
 	case ProcCheckedState_Unchecked:
@@ -7822,10 +7822,10 @@ check_proc_info :: proc(
 		return false
 	}
 	if pt.is_polymorphic && pt.is_poly_specialized {
-		e := pi.decl.entity
+		e := sync.atomic_load(&pi.decl.entity)
 		assert(e != nil)
 		fmt.assertf(
-			(e.flags & EntityFlag_Used) != 0,
+			(sync.atomic_load(&e.flags) & EntityFlag_Used) != 0,
 			"unused specialization '%s' queued for checking",
 			name,
 		)
@@ -7879,7 +7879,7 @@ check_proc_info :: proc(
 			ProcCheckedState_Checked,
 		)
 		if pi.body != nil {
-			e := pi.decl.entity
+			e := sync.atomic_load(&pi.decl.entity)
 			if e != nil {
 				sync.atomic_or(&e.flags, EntityFlag_ProcBodyChecked)}
 		}
@@ -7889,7 +7889,7 @@ check_proc_info :: proc(
 			ProcCheckedState_Unchecked,
 		)
 		if pi.body != nil {
-			e := pi.decl.entity
+			e := sync.atomic_load(&pi.decl.entity)
 			if e != nil {
 				sync.atomic_and(&e.flags, ~u64(EntityFlag_ProcBodyChecked))}
 		}
@@ -7923,10 +7923,10 @@ check_min_dep_bodies_were_checked :: proc(c: ^Checker) {
 			continue
 		}
 		original := e
-		for (e.flags & EntityFlag_Overridden) != 0 && e.aliased_of != nil {
+		for (sync.atomic_load(&e.flags) & EntityFlag_Overridden) != 0 && e.aliased_of != nil {
 			e = e.aliased_of
 		}
-		if e.Procedure.is_foreign || (e.flags & EntityFlag_ProcBodyChecked) != 0 {
+		if e.Procedure.is_foreign || (sync.atomic_load(&e.flags) & EntityFlag_ProcBodyChecked) != 0 {
 			continue
 		}
 		type_ := base_type(e.type)
@@ -7964,11 +7964,11 @@ check_safety_all_procedures_for_unchecked :: proc(c: ^Checker) {
 		}
 		assert(pi != nil)
 		assert(pi.decl != nil)
-		e := pi.decl.entity
+		e := sync.atomic_load(&pi.decl.entity)
 		proc_checked_state := sync.atomic_load(&pi.decl.proc_.proc_checked_state)
 		_ = proc_checked_state
-		if e != nil && (e.flags & EntityFlag_ProcBodyChecked) == 0 {
-			if (e.flags & EntityFlag_Used) != 0 {
+		if e != nil && (sync.atomic_load(&e.flags) & EntityFlag_ProcBodyChecked) == 0 {
+			if (sync.atomic_load(&e.flags) & EntityFlag_Used) != 0 {
 				// debugf("%.*s :: %s\n", LIT(e->token.string), type_to_string(e->type));
 				// debugf("proc body unchecked\n");
 				// debugf("Checked State: %s\n\n", ProcCheckedState_strings[proc_checked_state]);
@@ -8021,13 +8021,13 @@ consume_proc_info :: proc(
 	case ProcCheckedState_Checked:
 		return true
 	}
-	if pi.decl.parent != nil && pi.decl.parent.entity != nil {
-		parent := pi.decl.parent.entity
+	if pi.decl.parent != nil && sync.atomic_load(&pi.decl.parent.entity) != nil {
+		parent := sync.atomic_load(&pi.decl.parent.entity)
 		// NOTE(bill): Only check a nested procedure if its parent's body has been checked first
 		// This is prevent any possible race conditions in evaluation when multithreaded
 		// NOTE(bill): In single threaded mode, this should never happen
 		if parent.kind == Entity_Procedure &&
-		   (parent.flags & EntityFlag_ProcBodyChecked) == 0 {
+		   (sync.atomic_load(&parent.flags) & EntityFlag_ProcBodyChecked) == 0 {
 			pt := base_type(parent.type)
 			if !pt.Proc.is_polymorphic || pt.Proc.is_poly_specialized {
 				check_procedure_later(c, pi)
@@ -8052,20 +8052,20 @@ check_proc_info_worker_proc :: proc(data: rawptr) -> int {
 	c := wd.c
 	pi := cast(^ProcInfo)data
 	assert(pi.decl != nil)
-	if pi.decl.parent != nil && pi.decl.parent.entity != nil {
-		parent := pi.decl.parent.entity
+	if pi.decl.parent != nil && sync.atomic_load(&pi.decl.parent.entity) != nil {
+		parent := sync.atomic_load(&pi.decl.parent.entity)
 		// NOTE(bill): Only check a nested procedure if its parent's body has been checked first
 		// This is prevent any possible race conditions in evaluation when multithreaded
 		// NOTE(bill): In single threaded mode, this should never happen
 		if parent.kind == Entity_Procedure &&
-		   (parent.flags & EntityFlag_ProcBodyChecked) == 0 {
+		   (sync.atomic_load(&parent.flags) & EntityFlag_ProcBodyChecked) == 0 {
 			pt := base_type(parent.type)
 			if !pt.Proc.is_polymorphic || pt.Proc.is_poly_specialized {
 				// NOTE(bill): waits for the parent's body to be checked, which then adds it again,
 				// rather than adding itself again and again until then
 				pd := pi.decl.parent
 				mutex_lock(&pd.proc_.next_mutex)
-				waiting := (parent.flags & EntityFlag_ProcBodyChecked) == 0
+				waiting := (sync.atomic_load(&parent.flags) & EntityFlag_ProcBodyChecked) == 0
 				if waiting {
 					append(&pd.proc_.nested_to_check, pi)
 				}
@@ -8274,7 +8274,7 @@ check_deferred_procedures :: proc(c: ^Checker) {
 			)
 			continue
 		}
-		if (dst.flags & EntityFlag_Disabled) != 0 {
+		if (sync.atomic_load(&dst.flags) & EntityFlag_Disabled) != 0 {
 			// Prevent procedures that have been disabled from acting as deferrals.
 			src.Procedure.deferred_procedure = {}
 			continue

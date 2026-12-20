@@ -82,7 +82,7 @@ populate_using_entity_scope_field :: proc(
 		gb_string_free(ot)
 	} else {
 		add_entity(ctx, ctx.scope, nil, field_entity)
-		if field_entity.flags & EntityFlag_Using != 0 {
+		if sync.atomic_load(&field_entity.flags) & EntityFlag_Using != 0 {
 			populate_using_entity_scope(
 				ctx,
 				node,
@@ -510,7 +510,7 @@ add_polymorphic_record_entity :: proc(
 			original_type.Named.type_name.file if original_type.Named.type_name != nil && original_type.Named.type_name.file != nil else ctx.file
 		e.pkg = pkg
 		if original_type.Named.type_name != nil &&
-		   (original_type.Named.type_name.flags & EntityFlag_NotExported) != 0 {
+		   (sync.atomic_load(&original_type.Named.type_name.flags) & EntityFlag_NotExported) != 0 {
 			sync.atomic_or(&e.flags, EntityFlag_NotExported)}
 		e.TypeName.original_type_for_parapoly = original_type
 		e.decl_info = ctx.decl
@@ -2788,8 +2788,8 @@ subst_unify :: proc(
 			if pf.token.string != sf.token.string {
 				return Subst_NoMatch
 			}
-			if (pf.flags & EntityFlags_IsSubtype) !=
-			   (sf.flags & EntityFlags_IsSubtype) {
+			if (sync.atomic_load(&pf.flags) & EntityFlags_IsSubtype) !=
+			   (sync.atomic_load(&sf.flags) & EntityFlags_IsSubtype) {
 				return Subst_NoMatch // a `using`/subtype field must match one on the source
 			}
 			r := subst_unify(c, pf.type, sf.type, subst)
@@ -3945,11 +3945,11 @@ handle_parameter_value :: proc(
 				if e != nil {
 					if e.kind == .Entity_Procedure {
 						param_value.kind = .ParameterValue_Constant
-						param_value.value = exact_value_procedure(e.identifier)
+						param_value.value = exact_value_procedure(sync.atomic_load(&e.identifier))
 						param_value.proc_entity = e
-						add_entity_use(ctx, e.identifier, e)
+						add_entity_use(ctx, sync.atomic_load(&e.identifier), e)
 					} else {
-						if e.flags & EntityFlag_Param != 0 {
+						if sync.atomic_load(&e.flags) & EntityFlag_Param != 0 {
 							error(expr, "Default parameter cannot be another parameter")
 						} else {
 							if is_expr_from_a_parameter(ctx, expr) {
@@ -3957,7 +3957,7 @@ handle_parameter_value :: proc(
 							} else {
 								param_value.kind = .ParameterValue_Value
 								param_value.ast_value = expr
-								add_entity_use(ctx, e.identifier, e)
+								add_entity_use(ctx, sync.atomic_load(&e.identifier), e)
 							}
 						}
 					}
@@ -5318,7 +5318,7 @@ check_array_count :: proc(ctx: ^CheckerContext, o: ^Operand, e: ^Ast) -> i64 {
 				is_poly_type =
 					entity.kind == Entity_TypeName &&
 					entity.type == t_typeid &&
-					(entity.flags & EntityFlag_PolyConst) != 0
+					(sync.atomic_load(&entity.flags) & EntityFlag_PolyConst) != 0
 			}
 
 			// NOTE(bill, 2021-03-27): Improve error message for parametric polymorphic parameters which want to generate

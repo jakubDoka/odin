@@ -2536,12 +2536,12 @@ lookup_subtype_polymorphic_field :: proc(dst, src: ^Type) -> string {
 	assert(is_type_struct(src) || is_type_union(src))
 	if src.kind == .Type_Struct {wait_for_struct_fields(src)}
 	for f in src.Struct.fields {
-		if f.kind == .Entity_Variable && (f.flags & EntityFlags_IsSubtype) != 0 {
+		if f.kind == .Entity_Variable && (sync.atomic_load(&f.flags) & EntityFlags_IsSubtype) != 0 {
 			if are_types_identical(dst, f.type) {return f.token.string}
 			if src_is_ptr && is_type_pointer(dst) {
 				if are_types_identical(type_deref(dst), f.type) {return f.token.string}
 			}
-			if (f.flags & EntityFlag_Using) != 0 &&
+			if (sync.atomic_load(&f.flags) & EntityFlag_Using) != 0 &&
 			   is_type_struct(type_deref(f.type)) {
 				name := lookup_subtype_polymorphic_field(dst, f.type)
 				if len(name) > 0 {return name}
@@ -2563,7 +2563,7 @@ lookup_subtype_polymorphic_selection :: proc(
 	assert(is_type_struct(src) || is_type_union(src))
 	if src.kind == .Type_Struct {wait_for_struct_fields(src)}
 	for f, i in src.Struct.fields {
-		if f.kind == .Entity_Variable && (f.flags & EntityFlags_IsSubtype) != 0 {
+		if f.kind == .Entity_Variable && (sync.atomic_load(&f.flags) & EntityFlags_IsSubtype) != 0 {
 			if are_types_identical(dst, f.type) {
 				append(&sel.index, i32(i))
 				sel.entity = f
@@ -2577,7 +2577,7 @@ lookup_subtype_polymorphic_selection :: proc(
 					return true
 				}
 			}
-			if (f.flags & EntityFlags_IsSubtype) != 0 &&
+			if (sync.atomic_load(&f.flags) & EntityFlags_IsSubtype) != 0 &&
 			   is_type_struct(type_deref(f.type)) {
 				name := lookup_subtype_polymorphic_field(dst, f.type)
 				if len(name) > 0 {
@@ -2776,8 +2776,8 @@ are_types_identical_internal :: proc(
 				) {return false}
 				if xf.token.string != yf.token.string {return false}
 				if x.Struct.tags[i] != y.Struct.tags[i] {return false}
-				xf_flags := xf.flags & (EntityFlags_IsSubtype | EntityFlag_SoaSplit)
-				yf_flags := yf.flags & (EntityFlags_IsSubtype | EntityFlag_SoaSplit)
+				xf_flags := sync.atomic_load(&xf.flags) & (EntityFlags_IsSubtype | EntityFlag_SoaSplit)
+				yf_flags := sync.atomic_load(&yf.flags) & (EntityFlags_IsSubtype | EntityFlag_SoaSplit)
 				if xf_flags != yf_flags {return false}
 			}
 			// TODO(bill): Which is the correct logic here?
@@ -3009,7 +3009,7 @@ union_tag_size :: proc(u: ^Type) -> i64 {
 	u := base_type(u)
 	assert(u.kind == Type_Union)
 	wait_for_union_variants(u)
-	if u.Union.tag_size > 0 {return i64(u.Union.tag_size)}
+	if sync.atomic_load(&u.Union.tag_size) > 0 {return i64(sync.atomic_load(&u.Union.tag_size))}
 	n := u64(len(u.Union.variants))
 	if n == 0 {return 0}
 	max_align: i64 = 1
@@ -3032,7 +3032,7 @@ union_tag_size :: proc(u: ^Type) -> i64 {
 		}
 	}
 	sync.atomic_store(&u.Union.tag_size, i16(min(max_align, build_context.max_align, 8)))
-	return i64(u.Union.tag_size)
+	return i64(sync.atomic_load(&u.Union.tag_size))
 }
 union_tag_type :: proc(u: ^Type) -> ^Type {
 	s := union_tag_size(u)
@@ -4188,7 +4188,7 @@ wait_for_union_variants :: proc(t: ^Type) {
 }
 type_align_of_internal :: proc(t: ^Type, path: ^TypePath) -> i64 {
 	assert(path != nil)
-	if t.failure {return FAILURE_ALIGNMENT}
+	if sync.atomic_load(&t.failure) {return FAILURE_ALIGNMENT}
 	t := base_type(t)
 	#partial switch t.kind {
 	case Type_Basic:
@@ -4461,7 +4461,7 @@ type_set_offsets :: proc(t: ^Type) -> bool {
 	return false
 }
 type_size_of_internal :: proc(t: ^Type, path: ^TypePath) -> i64 {
-	if t.failure {
+	if sync.atomic_load(&t.failure) {
 		return FAILURE_SIZE
 	}
 	#partial switch t.kind {
@@ -4760,7 +4760,7 @@ type_offset_of :: proc(
 			case -1:
 				if field_type_ != nil {field_type_^ = union_tag_type(t)}
 				union_tag_size(t)
-				return t.Union.variant_block_size
+				return sync.atomic_load(&t.Union.variant_block_size)
 			}
 		}
 	}
@@ -4864,7 +4864,7 @@ check_is_assignable_to_using_subtype :: proc(
 	dst_is_polymorphic := is_type_polymorphic(dst)
 	for i in 0 ..< len(src.Struct.fields) {
 		f := src.Struct.fields[i]
-		if f.kind != .Entity_Variable || (f.flags & EntityFlags_IsSubtype) == 0 {
+		if f.kind != .Entity_Variable || (sync.atomic_load(&f.flags) & EntityFlags_IsSubtype) == 0 {
 			continue
 		}
 		if allow_polymorphic && dst_is_polymorphic {
@@ -4883,7 +4883,7 @@ check_is_assignable_to_using_subtype :: proc(
 				return level + 1
 			}
 		}
-		if (f.flags & EntityFlags_IsSubtype) != 0 {
+		if (sync.atomic_load(&f.flags) & EntityFlags_IsSubtype) != 0 {
 			nested_level := check_is_assignable_to_using_subtype(
 				f.type,
 				dst,
@@ -4910,7 +4910,7 @@ check_is_assignable_to_using_offset_zero_subtype :: proc(
 	// but exit on the first field that is not at offset 0.
 	for i in 0 ..< len(src_struct.Struct.fields) {
 		f := src_struct.Struct.fields[i]
-		if f.kind != .Entity_Variable || (f.flags & EntityFlags_IsSubtype) == 0 {
+		if f.kind != .Entity_Variable || (sync.atomic_load(&f.flags) & EntityFlags_IsSubtype) == 0 {
 			continue
 		}
 		field_type: ^Type
@@ -5437,10 +5437,10 @@ write_type_to_string :: proc(
 					continue
 				}
 				if var_.kind == Entity_Variable {
-					if (var_.flags & EntityFlag_CVarArg) != 0 {
+					if (sync.atomic_load(&var_.flags) & EntityFlag_CVarArg) != 0 {
 						str = gb_string_appendc(str, "#c_vararg ")
 					}
-					if (var_.flags & EntityFlag_Ellipsis) != 0 {
+					if (sync.atomic_load(&var_.flags) & EntityFlag_Ellipsis) != 0 {
 						slice := base_type(var_.type)
 						str = gb_string_appendc(str, "..")
 						assert(var_.type.kind == Type_Slice)

@@ -89,7 +89,7 @@ lb_scan_for_sret_rvo :: proc(p: ^lbProcedure) {
 	if ret_expr.kind != .Ast_Ident do return
 	e := checker.entity_of_node(ret_expr)
 	if e == nil || e.kind != .Entity_Variable do return
-	if e.flags & checker.EntityFlag_Static != 0 do return
+	if sync.atomic_load(&e.flags) & checker.EntityFlag_Static != 0 do return
 	if !checker.are_types_identical(e.type, p.return_ptr.type) do return
 
 	#reverse for stmt in stmts[:len(stmts) - 1] {
@@ -2986,7 +2986,7 @@ lb_store_type_case_implicit :: proc(
 ) {
 	e := checker.implicit_entity_of_node(clause)
 	assert(e != nil)
-	if e.flags & checker.EntityFlag_Value != 0 {
+	if sync.atomic_load(&e.flags) & checker.EntityFlag_Value != 0 {
 		// by value
 		if checker.are_types_identical(e.type, value.type) {
 			x := lb_add_local_entity(p, e.type, e, false)
@@ -3027,7 +3027,7 @@ lb_store_range_stmt_val :: proc(
 		return {}
 	}
 
-	if e.flags & checker.EntityFlag_Value == 0 {
+	if sync.atomic_load(&e.flags) & checker.EntityFlag_Value == 0 {
 		if addr, ok := lb_load_address(p, value); ok {
 			ptr := lb_addr_get_ptr(p, addr)
 			lb_add_entity_local(p, e, ptr)
@@ -3171,7 +3171,7 @@ lb_build_type_switch_stmt :: proc(
 			continue
 		}
 		case_entity := checker.implicit_entity_of_node(clause)
-		all_by_reference = (case_entity.flags & checker.EntityFlag_Value) == 0
+		all_by_reference = (sync.atomic_load(&case_entity.flags) & checker.EntityFlag_Value) == 0
 		break
 	}
 
@@ -3224,7 +3224,7 @@ lb_build_type_switch_stmt :: proc(
 
 		if len(cc.list) == 0 {
 			lb_start_block(p, default_block)
-			if (case_entity.flags & checker.EntityFlag_Value) != 0 {
+			if (sync.atomic_load(&case_entity.flags) & checker.EntityFlag_Value) != 0 {
 				lb_store_type_case_implicit(p, clause, parent_value, true)
 			} else {
 				lb_store_type_case_implicit(p, clause, parent_ptr, true)
@@ -3280,7 +3280,7 @@ lb_build_type_switch_stmt :: proc(
 
 		lb_start_block(p, body)
 
-		by_reference := (case_entity.flags & checker.EntityFlag_Value) == 0
+		by_reference := (sync.atomic_load(&case_entity.flags) & checker.EntityFlag_Value) == 0
 
 		if len(cc.list) == 1 && !saw_nil {
 			data: lbValue
@@ -3375,7 +3375,7 @@ lb_build_static_variables :: proc(p: ^lbProcedure, vd: ^checker.AstValueDecl) {
 	for ident, i in vd.names {
 		assert(!checker.is_blank_ident(ident))
 		e := checker.entity_of_node(ident)
-		assert(e.flags & checker.EntityFlag_Static != 0)
+		assert(sync.atomic_load(&e.flags) & checker.EntityFlag_Static != 0)
 		lb_lock_symbols(m)
 		defer lb_unlock_symbols(m)
 		if _, found := lb_lookup_entity_symbol(m, e); found {
@@ -4095,7 +4095,7 @@ lb_build_stmt :: proc(p: ^lbProcedure, node: ^checker.Ast) {
 							name.Ident.token.string,
 						)
 					}
-					if e.flags & checker.EntityFlag_Static != 0 {
+					if sync.atomic_load(&e.flags) & checker.EntityFlag_Static != 0 {
 						// NOTE(bill): If one of the entities is static, they all are
 						is_static = true
 						break
