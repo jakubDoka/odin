@@ -406,6 +406,64 @@ lb_emit_signed_floor_mod :: proc(
 	return lb_emit_select(p, cond, corrected, r)
 }
 
+// A 16 byte integer array is one SSE2 operation. Both operands are read
+// before the result is written, and the loads tolerate any alignment.
+lb_emit_arith_array_v128 :: proc(
+	p: ^lbProcedure,
+	op: checker.TokenKind,
+	x, y: lbValue,
+	type: ^Type,
+) -> (
+	lbValue,
+	bool,
+) {
+	@(static, rodata)
+	ops := #partial [checker.TokenKind]bac.Bin_Op {
+		.Token_Add = .Add,
+		.Token_Sub = .Sub,
+		.Token_And = .And,
+		.Token_Or  = .Or,
+		.Token_Xor = .Xor,
+	}
+	t := checker.base_type(type)
+	if ops[op] == {} || t.kind != .Type_Array || checker.type_size_of(t) != 16 {
+		return {}, false
+	}
+	elem := checker.core_type(t.Array.elem)
+	if !checker.is_type_integer(elem) || checker.is_type_different_to_arch_endianness(elem) {
+		return {}, false
+	}
+	lane: bac.Lane_Type
+	switch checker.type_size_of(elem) {
+	case 1:
+		lane = .I8
+	case 2:
+		lane = .I16
+	case 4:
+		lane = .I32
+	case 8:
+		lane = .I64
+	case:
+		return {}, false
+	}
+	if p.current == nil || p.current.terminated do return {}, false
+
+	left := lb_load_simd_v128(p, {node = x.node, type = type, is_address = true})
+	right := lb_load_simd_v128(
+		p,
+		{node = y.node, type = type, is_address = true},
+		distinct_storage = op == .Token_Sub || op == .Token_Xor,
+	)
+	value := lb_retain(
+		p,
+		bac.add_bin_op(&p.ir, "array.simd", ops[op], .V128, left, right, lane = lane),
+	)
+	slot := lb_add_local_generated_temp(p, type, 16)
+	b := lb_current_block(p)
+	b.mem = lb_retain(p, bac.add_store(&p.ir, "array.simd", b.ctrl, b.mem, slot.node, value))
+	return {node = slot.node, type = type, is_address = true}, true
+}
+
 // 689–758
 lb_emit_arith_array :: proc(
 	p: ^lbProcedure,
@@ -432,6 +490,8 @@ lb_emit_arith_array :: proc(
 	// The value's backing storage may differ from the original lvalue.
 	x := lb_addr_get_ptr(p, {node = lhs.node, type = lhs.type})
 	y := lb_addr_get_ptr(p, {node = rhs.node, type = rhs.type})
+
+	if value, ok := lb_emit_arith_array_v128(p, op, x, y, type); ok do return value
 
 	res := lb_add_local_generated(p, type, false)
 	dst := lb_addr_get_ptr(p, res)
@@ -1419,6 +1479,11 @@ lb_emit_arith :: proc(
 		res.node = lb_emit_binop(p, .Xor, lhs, rhs).node
 		return res
 	case .Token_Shl:
+		if lb_shift_count_is_exact(lhs, rhs) {
+			rhs = lb_emit_conv(p, rhs, lhs.type)
+			res.node = lb_emit_binop(p, .Shl, lhs, rhs).node
+			return res
+		}
 		bit_size := lb_const_int(p, rhs.type, 8 * checker.type_size_of(lhs.type))
 		width_test := lb_emit_compare(p, .U_Lt, rhs, bit_size)
 
@@ -1431,6 +1496,12 @@ lb_emit_arith :: proc(
 		res.node = lb_emit_select(p, width_test, shifted, zero).node
 		return res
 	case .Token_Shr:
+		if lb_shift_count_is_exact(lhs, rhs) {
+			rhs = lb_emit_conv(p, rhs, lhs.type)
+			op: bac.Bin_Op = .U_Shr if checker.is_type_unsigned(integral_type) else .Shr
+			res.node = lb_emit_binop(p, op, lhs, rhs).node
+			return res
+		}
 		bit_size := lb_const_int(p, rhs.type, 8 * checker.type_size_of(lhs.type))
 		width_test := lb_emit_compare(p, .U_Lt, rhs, bit_size)
 
@@ -1463,6 +1534,20 @@ lb_emit_arith :: proc(
 	}
 
 	panic("unhandled operator of lb_emit_arith")
+}
+
+// bac's amd64 lowering already gives an oversized count Odin's result (zero, or
+// the sign for an arithmetic shift), comparing the count at its own width. That
+// holds only while converting the count to the operand type cannot truncate it.
+lb_shift_count_is_exact :: proc(lhs, rhs: lbValue) -> bool {
+	if checker.build_context.metrics.arch != checker.TargetArch_amd64 do return false
+	count := checker.core_type(rhs.type)
+	return(
+		checker.is_type_integer(count) &&
+		checker.is_type_unsigned(count) &&
+		!checker.is_type_different_to_arch_endianness(count) &&
+		checker.type_size_of(count) <= checker.type_size_of(lhs.type) \
+	)
 }
 
 // 2156–2163

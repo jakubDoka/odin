@@ -364,20 +364,41 @@ lb_source_code_location_global_ptr :: proc(
 	loc: lbValue,
 	name: string,
 ) -> lbValue {
+	symbol := lb_source_code_location_global_symbol(m, loc, name)
+	return lb_static_symbol(m, checker.alloc_type_pointer(loc.type), symbol)
+}
+
+// The first global with the same name and image is reused, exactly as a scan of
+// all data in declaration order would find it.
+lb_source_code_location_global_symbol :: proc(
+	m: ^lbModule,
+	loc: lbValue,
+	name: string,
+) -> lbSymbol {
 	image := loc.static_value.image
 	lb_lock_symbols(m)
 	defer lb_unlock_symbols(m)
-	for item, i in m.elf_data {
-		if item.name != name || !lb_data_images_equal(item, image) do continue
-		return lb_static_symbol(
-			m,
-			checker.alloc_type_pointer(loc.type),
-			{.Data, u32(i), loc.type},
-		)
+	context.allocator = m.allocator
+	if ids, found := m.location_names[name]; found {
+		for id in ids {
+			if lb_data_images_equal(m.elf_data[id], image) {
+				return {.Data, id, loc.type}
+			}
+		}
 	}
-	storage := lb_data_declare(m, loc.type, name)
-	lb_data_set_image(m, storage, image)
-	return lb_static_symbol(m, checker.alloc_type_pointer(loc.type), storage)
+	storage := lb_data_declare(m, loc.type, name, image = &image)
+	ids := m.location_names[m.elf_data[storage.id].name]
+	append(&ids, storage.id)
+	m.location_names[m.elf_data[storage.id].name] = ids
+	return storage
+}
+
+// The procedure name is keyed by its storage; equal names in other buffers only
+// miss the shortcut.
+lbLocationKey :: struct {
+	procedure_data: uintptr,
+	procedure_len:  int,
+	pos:            checker.TokenPos,
 }
 
 // Lines 530–533.
@@ -393,17 +414,30 @@ lb_emit_source_code_location_as_global_ptr_TokenPos :: proc(
 }
 
 // Lines 535–538.
+// The name and image only depend on the procedure and position, so a known
+// location skips building both.
 lb_const_source_code_location_as_global_ptr :: proc(
 	m: ^lbModule,
 	procedure: string,
 	pos: checker.TokenPos,
 ) -> lbValue {
-	loc := lb_const_source_code_location_const(m, procedure, pos)
-	return lb_source_code_location_global_ptr(
-		m,
-		loc,
-		lb_source_code_location_gen_name(procedure, pos),
-	)
+	key := lbLocationKey{uintptr(raw_data(procedure)), len(procedure), pos}
+	lb_lock_symbols(m)
+	symbol, found := m.location_globals[key]
+	lb_unlock_symbols(m)
+	if !found {
+		loc := lb_const_source_code_location_const(m, procedure, pos)
+		symbol = lb_source_code_location_global_symbol(
+			m,
+			loc,
+			lb_source_code_location_gen_name(procedure, pos),
+		)
+		lb_lock_symbols(m)
+		context.allocator = m.allocator
+		m.location_globals[key] = symbol
+		lb_unlock_symbols(m)
+	}
+	return lb_static_symbol(m, checker.alloc_type_pointer(symbol.type), symbol)
 }
 
 // Lines 540–543.
@@ -411,15 +445,11 @@ lb_emit_source_code_location_as_global_ptr_Ast :: proc(
 	p: ^lbProcedure,
 	node: ^checker.Ast,
 ) -> lbValue {
-	loc := lb_emit_source_code_location_const(p, node)
-	return lb_materialize_static_value(
-		p,
-		lb_source_code_location_global_ptr(
-			p.module,
-			loc,
-			lb_source_code_location_gen_name(p, node),
-		),
-	)
+	procedure: string
+	if p.entity != nil do procedure = p.entity.token.string
+	pos: checker.TokenPos
+	if node != nil do pos = checker.ast_token(node).pos
+	return lb_emit_source_code_location_as_global_ptr_TokenPos(p, procedure, pos)
 }
 
 lb_emit_source_code_location_as_global_ptr :: proc {

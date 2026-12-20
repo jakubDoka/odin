@@ -41,34 +41,30 @@ lb_polymorphic_instance_cmp :: proc(a: rawptr, b: rawptr) -> i32 {
 
 // Odin/src/llvm_backend_stmt.cpp:32-67
 // NOTE(bill): @RVO Check if a call expression returns by sret with a return type matching dst_type.
-// Returns the callee's function type if eligible for copy elision, nullptr otherwise.
+// Reports whether the call is eligible for copy elision.
 lb_call_sret_eligible :: proc(
 	p: ^lbProcedure,
 	call_expr: ^checker.Ast,
 	dst_type: ^Type,
-) -> ^lbFunctionType {
+) -> bool {
 	assert(call_expr.kind == .Ast_CallExpr)
-	if call_expr.CallExpr.optional_ok_one do return nil
+	if call_expr.CallExpr.optional_ok_one do return false
 	proc_expr := checker.unparen_expr(call_expr.CallExpr.proc_)
 	tv := checker.type_and_value_of_expr(proc_expr)
-	if tv.mode == .Addressing_Type || tv.mode == .Addressing_Builtin do return nil
+	if tv.mode == .Addressing_Type || tv.mode == .Addressing_Builtin do return false
 
 	e := checker.entity_of_node(proc_expr)
 	if e != nil {
-		if e.kind == .Entity_AsmTemplate do return nil
-		if e.kind == .Entity_Procedure && e.Procedure.is_objc_impl_or_import do return nil
-		if checker.entity_has_deferred_procedure(e) do return nil
+		if e.kind == .Entity_AsmTemplate do return false
+		if e.kind == .Entity_Procedure && e.Procedure.is_objc_impl_or_import do return false
+		if checker.entity_has_deferred_procedure(e) do return false
 	}
 	pt := checker.base_type(tv.type)
-	if pt == nil || pt.kind != .Type_Proc || pt.Proc.results == nil do return nil
-	if !checker.are_types_identical(dst_type, checker.reduce_tuple_to_single_type(pt.Proc.results)) do return nil
+	if pt == nil || pt.kind != .Type_Proc || pt.Proc.results == nil do return false
+	if !checker.are_types_identical(dst_type, checker.reduce_tuple_to_single_type(pt.Proc.results)) do return false
 
-	context.allocator = p.module.allocator
-	abi := lb_abi_function_type(pt, p.allocator, p.module)
-	if abi.result.kind != .Pointer || abi.unsupported != nil do return nil
-	ft := new(lbFunctionType, p.allocator)
-	ft^ = abi
-	return ft
+	abi := lb_abi_function_type_cached(pt, p.module)
+	return abi.result.kind == .Pointer && abi.unsupported == nil
 }
 
 // Odin/src/llvm_backend_stmt.cpp:72-168
@@ -105,7 +101,7 @@ lb_scan_for_sret_rvo :: proc(p: ^lbProcedure) {
 				   e.Variable.custom_align == 0 {
 					rhs := checker.unparen_expr(vd.values[0])
 					if rhs.kind == .Ast_CallExpr &&
-					   lb_call_sret_eligible(p, rhs, e.type) != nil {
+					   lb_call_sret_eligible(p, rhs, e.type) {
 						p.sret_rvo_entity = e
 					}
 				}
@@ -3628,7 +3624,7 @@ lb_build_return_stmt :: proc(
 		rhs := checker.unparen_expr(return_results[0])
 		if len(p.defer_stmts) == 0 &&
 		   rhs.kind == .Ast_CallExpr &&
-		   lb_call_sret_eligible(p, rhs, fields[0].type) != nil {
+		   lb_call_sret_eligible(p, rhs, fields[0].type) {
 			ptr := lb_addr_get_ptr(p, p.return_ptr)
 			lb_build_call_expr(p, rhs, &ptr)
 			lb_build_return_stmt_internal(
@@ -3833,6 +3829,14 @@ lb_build_assign_stmt_array :: proc(
 	lb_addr_store(p, rhs_local, rhs)
 	y := lb_addr_get_ptr(p, rhs_local)
 
+	if lhs.kind == lbAddr_Default {
+		x := lb_addr_get_ptr(p, lhs)
+		if res, ok := lb_emit_arith_array_v128(p, op, x, y, lhs_type); ok {
+			lb_addr_store(p, lhs, res)
+			return
+		}
+	}
+
 	if lhs.kind == lbAddr_Swizzle ||
 	   lhs.kind == lbAddr_SwizzleLarge ||
 	   lhs.kind == lbAddr_SwizzleSoa {
@@ -3929,7 +3933,7 @@ lb_build_assign_stmt :: proc(p: ^lbProcedure, as: ^checker.AstAssignStmt) {
 					lval := lb_build_addr(p, as.lhs[0])
 					if p.current == nil || p.current.terminated do return
 					if lb_is_alloca_addr(p, lval) && lval.kind == lbAddr_Default {
-						if lb_call_sret_eligible(p, rhs_expr, lb_addr_type(lval)) != nil {
+						if lb_call_sret_eligible(p, rhs_expr, lb_addr_type(lval)) {
 							dst := lb_addr_get_ptr(p, lval)
 							lb_build_call_expr(p, rhs_expr, &dst)
 							return
@@ -4132,7 +4136,7 @@ lb_build_stmt :: proc(p: ^lbProcedure, node: ^checker.Ast) {
 					e := checker.entity_of_node(vd.names[0])
 					if rhs_expr.kind == checker.Ast_CallExpr &&
 					   e != nil &&
-					   lb_call_sret_eligible(p, rhs_expr, e.type) != nil {
+					   lb_call_sret_eligible(p, rhs_expr, e.type) {
 						dst: lbValue
 						if e == p.sret_rvo_entity {
 							dst = lb_addr_get_ptr(p, p.return_ptr)
@@ -4140,8 +4144,10 @@ lb_build_stmt :: proc(p: ^lbProcedure, node: ^checker.Ast) {
 						} else {
 							local := lb_add_local_entity(p, e.type, e, true)
 							dst = lb_addr_get_ptr(p, local)
+							p.sret_dst_fresh = true
 						}
 						lb_build_call_expr(p, rhs_expr, &dst)
+						p.sret_dst_fresh = false
 						break
 					}
 				}

@@ -76,6 +76,8 @@ the watchdog actually fired before treating those numeric statuses as timeouts
 The pinned oracle matched itself on all 358 execution rows after two
 independent object builds, links, and runs per row. The verification
 reported no build failures, link failures, timeouts, or output mismatches.
+The smoke cases from `bit_counts` through `small_array_simd` were added
+later and matched the oracle against itself in the same way.
 
 | Case | Expected oracle result (stdout and stderr sizes in bytes) |
 |---|---|
@@ -85,6 +87,14 @@ reported no build failures, link failures, timeouts, or output mismatches.
 | `byte_lanes_and_powers_of_two` — `odinc2/corpus/byte_lanes_and_powers_of_two` | Exit 0; stderr 2,902 bytes |
 | `zero_stores` — `odinc2/corpus/zero_stores` | Exit 0; stderr 50 bytes |
 | `rebuild_from_own_fields` — `odinc2/corpus/rebuild_from_own_fields` | Exit 0; writes `9 12 11315\n` to stderr |
+| `bit_counts` — `odinc2/corpus/bit_counts` | Exit 0; stdout 9,539 bytes. Also matches with `-microarch:x86-64` (no POPCNT). |
+| `shift_widths` — `odinc2/corpus/shift_widths` | Exit 0; stdout 371,340 bytes |
+| `overflow_extrema` — `odinc2/corpus/overflow_extrema` | Exit 0; stdout 306,898 bytes |
+| `switch_trees` — `odinc2/corpus/switch_trees` | Exit 0; stdout 6,188 bytes |
+| `zero_globals` — `odinc2/corpus/zero_globals` | Exit 0; stdout 139 bytes |
+| `sret_locals` — `odinc2/corpus/sret_locals` | Exit 0; stdout 283 bytes |
+| `location_dedup` — `odinc2/corpus/location_dedup` | Exit 0; stdout 169 bytes |
+| `small_array_simd` — `odinc2/corpus/small_array_simd` | Exit 0; stdout 2,934 bytes |
 | `program/arithmetic` | Exit 45; both streams empty |
 | `program/big-gen` | Exit 247; both streams empty |
 | `program/boids` | Exit 127; stdout 260,090 bytes. Redirect stdio: a terminal on stdout selects the interactive infinite loop. |

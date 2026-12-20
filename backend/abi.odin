@@ -9,6 +9,7 @@ import "../vendored/odin-son/utils/arna"
 import "core:mem"
 import "core:slice"
 import "core:time"
+import "base:runtime"
 
 LB_AMD64_SWIFTSELF_CC :: len(amd64.CC_TABLE)
 
@@ -275,6 +276,25 @@ lb_abi_has_wide_vector :: proc(type: ^Type) -> bool {
 		)
 	}
 	return false
+}
+
+lbAbiCacheKey :: struct {
+	type:      ^Type,
+	swiftself: bool,
+}
+
+// Classification is a pure function of the procedure type and the module's
+// context convention, so each worker keeps its own copy and never locks.
+@(thread_local)
+lb_abi_cache: map[lbAbiCacheKey]lbFunctionType
+
+lb_abi_function_type_cached :: proc(type: ^Type, m: ^lbModule) -> lbFunctionType {
+	key := lbAbiCacheKey{type, m != nil && m.gen != nil && m.gen.odin_swiftself}
+	if ft, found := lb_abi_cache[key]; found do return ft
+	context.allocator = runtime.heap_allocator()
+	ft := lb_abi_function_type(type, context.allocator, m)
+	lb_abi_cache[key] = ft
+	return ft
 }
 
 lb_abi_function_type :: proc(
@@ -544,7 +564,7 @@ lb_abi_call :: proc(
 	if p.current == nil || p.current.terminated do return {}
 	assert(callee.node != 0 && !callee.is_address)
 	if p.module != nil do context.allocator = p.module.allocator
-	ft := lb_abi_function_type(callee.type, p.allocator, p.module)
+	ft := lb_abi_function_type_cached(callee.type, p.module)
 	if reason, unsupported := ft.unsupported.?; unsupported {
 		return lb_emit_unsupported_value(
 			p,
@@ -576,7 +596,12 @@ lb_abi_call :: proc(
 				),
 			)
 		}
-		if sret_dst == nil || sret_dst.node == 0 || sret_dst.node != addr.node {
+		// A local declared by this call cannot be seen by the callee yet, so it
+		// is the result slot itself.
+		fresh := p.sret_dst_fresh && sret_dst != nil && sret_dst.node != 0
+		if fresh && !ft.is_foreign {
+			addr = {node = sret_dst.node, type = ret.type}
+		} else if sret_dst == nil || sret_dst.node == 0 || sret_dst.node != addr.node {
 			addr = lb_abi_local(p, ret.type)
 		}
 		result = {

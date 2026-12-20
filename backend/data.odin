@@ -103,6 +103,7 @@ lb_data_declare :: proc(
 	t: ^Type,
 	name := "",
 	binding: Elf_Binding = .Local,
+	image: ^lbDataImage = nil,
 ) -> lbSymbol {
 	lb_lock_symbols(m)
 	defer lb_unlock_symbols(m)
@@ -124,7 +125,13 @@ lb_data_declare :: proc(
 	}
 	if binding != .Undefined {
 		item.align = int(checker.type_align_of(t))
-		item.bytes = lb_data_image(m, t).bytes
+		if image != nil {
+			assert(len(image.bytes) == int(checker.type_size_of(t)))
+			item.bytes = image.bytes
+			item.relocs = image.relocs[:]
+		} else {
+			item.bytes = lb_data_image(m, t).bytes
+		}
 	}
 	append(&m.elf_data, item)
 	return symbol
@@ -143,9 +150,8 @@ lb_data_set_image :: proc(m: ^lbModule, symbol: lbSymbol, image: lbDataImage) {
 lb_data_declare_image :: proc(m: ^lbModule, t: ^Type, image: lbDataImage, name := "") -> lbSymbol {
 	lb_lock_symbols(m)
 	defer lb_unlock_symbols(m)
-	symbol := lb_data_declare(m, t, name)
-	lb_data_set_image(m, symbol, image)
-	return symbol
+	image := image
+	return lb_data_declare(m, t, name, image = &image)
 }
 
 lb_data_write_bits :: proc(
@@ -337,8 +343,7 @@ lb_data_storage :: proc(m: ^lbModule, value: lbValue) -> lbSymbol {
 	data := value.static_value
 	assert(data != nil)
 	if data.storage.type == nil {
-		data.storage = lb_data_declare(m, value.type)
-		lb_data_set_image(m, data.storage, data.image)
+		data.storage = lb_data_declare(m, value.type, image = &data.image)
 	}
 	return data.storage
 }

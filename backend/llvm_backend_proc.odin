@@ -724,6 +724,28 @@ lb_build_builtin_simd_proc :: proc(
 		return lb_unsupported_builtin(p, expr, tv.type, builtin_id, .SIMD)
 	}
 
+	if is_select {
+		lane, ok := lb_simd_integer_lane(tv.type)
+		cond := checker.base_type(checker.type_of_expr(args[0]))
+		byte_cond := cond.kind == .Type_SimdVector && checker.type_size_of(cond) == 16
+		if byte_cond {
+			cond_elem := checker.core_type(cond.SimdVector.elem)
+			byte_cond =
+				checker.type_size_of(cond_elem) == 1 &&
+				!checker.is_type_different_to_arch_endianness(cond_elem) &&
+				(checker.is_type_integer(cond_elem) || checker.is_type_boolean(cond_elem))
+		}
+		if ok && lane == .I8 && byte_cond {
+			values: [3]lbValue
+			for arg, i in args {
+				values[i] = lb_build_expr(p, arg)
+				if lb_builtin_path_ended(p) do return {}
+				if i + 1 < len(args) do values[i] = lb_snapshot_value(p, values[i])
+			}
+			return lb_emit_simd_select_bytes(p, values[0], values[1], values[2], tv.type)
+		}
+	}
+
 	// Byte lanes of a 128-bit vector have single SSE2 instructions.
 	if builtin_id == .BuiltinProc_simd_lanes_eq || is_mask_extract {
 		if lane, ok := lb_simd_integer_lane(checker.type_of_expr(args[0])); ok && lane == .I8 {

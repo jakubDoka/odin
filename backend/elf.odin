@@ -106,7 +106,9 @@ emit_elf :: proc(
 
 	data_bytes: [dynamic]u8
 	data_off := make([]int, len(data))
-	data_align := 1
+	// Definitions that are still all zero and point nowhere occupy no file space.
+	in_bss := make([]bool, len(data))
+	data_align, bss_align, bss_size := 1, 1, 0
 	for &item, i in data {
 		if item.binding == .Undefined {
 			assert(len(item.bytes) == 0 && len(item.relocs) == 0)
@@ -114,6 +116,14 @@ emit_elf :: proc(
 		}
 
 		assert(item.align > 0 && item.align & (item.align - 1) == 0)
+		if len(item.relocs) == 0 && slice.all_of(item.bytes, 0) {
+			in_bss[i] = true
+			bss_align = max(bss_align, item.align)
+			bss_size = mem.align_forward_int(bss_size, item.align)
+			data_off[i] = bss_size
+			bss_size += len(item.bytes)
+			continue
+		}
 		data_align = max(data_align, item.align)
 		pad(&data_bytes, item.align)
 		data_off[i] = len(data_bytes)
@@ -158,12 +168,13 @@ emit_elf :: proc(
 			if item.binding != binding do continue
 			assert(binding == .Local || item.name != "")
 			data_sym[i] = u32(len(symtab))
+			section: Section = .Bss if in_bss[i] else .Data
 			append(
 				&symtab,
 				Elf64_Sym {
 					st_name = strtab_add(&str, item.name),
 					st_info = {bind = bind, type = .Object},
-					st_shndx = .Null if binding == .Undefined else .Data,
+					st_shndx = .Null if binding == .Undefined else section,
 					st_value = u64(data_off[i]),
 					st_size = u64(len(item.bytes)),
 				},
@@ -261,6 +272,7 @@ emit_elf :: proc(
 	name_rodata := strtab_add(&shstr, ".rodata")
 	name_data := strtab_add(&shstr, ".data")
 	name_reladata := strtab_add(&shstr, ".rela.data")
+	name_bss := strtab_add(&shstr, ".bss")
 	name_symtab := strtab_add(&shstr, ".symtab")
 	name_strtab := strtab_add(&shstr, ".strtab")
 	name_shstrtab := strtab_add(&shstr, ".shstrtab")
@@ -333,6 +345,14 @@ emit_elf :: proc(
 			sh_info = u32(Section.Data),
 			sh_addralign = 8,
 			sh_entsize = size_of(Elf64_Rela),
+		},
+		.Bss = {
+			sh_name = name_bss,
+			sh_type = .Nobits,
+			sh_flags = {.Alloc, .Write},
+			sh_offset = u64(len(b)),
+			sh_size = u64(bss_size),
+			sh_addralign = u64(bss_align),
 		},
 		.Symtab = {
 			sh_name = name_symtab,
@@ -447,6 +467,7 @@ emit_elf :: proc(
 		Symtab   = 2,
 		Strtab   = 3,
 		Rela     = 4,
+		Nobits   = 8,
 	}
 
 	Sh_Flag :: enum u64 {
@@ -490,6 +511,7 @@ emit_elf :: proc(
 		Rodata,
 		Data,
 		Rela_Data,
+		Bss,
 		Symtab,
 		Strtab,
 		Shstrtab,

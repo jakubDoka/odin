@@ -45,6 +45,8 @@ lbProcedure :: struct {
 	abi_parent:           ^lbProcedure,
 	abi_results:          [dynamic; 2]^lbPhi,
 	abi_context:          lbValue,
+	// The pending sret destination is a local declared by this very call.
+	sret_dst_fresh:       bool,
 	using metadata:       lbProcedureMetadata,
 }
 
@@ -769,7 +771,16 @@ lb_load_simd_v128 :: proc(
 	// prevents bac's scalar simplifications from collapsing equal vector inputs.
 	if distinct_storage || lb_pointer_alignment(p, addr) < 16 {
 		slot := lb_add_local_generated_temp(p, value.type, 16)
-		lb_emit_store(p, slot, value)
+		// Copied in words, so bac cannot forward the unaligned vector load
+		// itself into a folded memory operand.
+		lb_copy_memory(
+			p,
+			{node = slot.node, type = checker.t_rawptr},
+			{node = value.node, type = checker.t_rawptr},
+			lb_const_int(p, checker.t_uintptr, 16),
+			false,
+			false,
+		)
 		addr = slot.node
 	}
 
@@ -897,6 +908,27 @@ lb_emit_simd_lanes_eq :: proc(
 		lane = .I8,
 	)
 	return lb_store_simd_v128(p, lb_retain(p, equal), type)
+}
+
+// Lanes whose condition byte is nonzero take the first value. The mask is
+// normalised with a byte compare against zero, so any nonzero byte counts.
+lb_emit_simd_select_bytes :: proc(
+	p: ^lbProcedure,
+	cond, on_true, on_false: lbValue,
+	type: ^Type,
+) -> lbValue {
+	mask := lb_load_simd_v128(p, cond)
+	x := lb_load_simd_v128(p, on_true)
+	y := lb_load_simd_v128(p, on_false)
+	vector :: proc(p: ^lbProcedure, op: bac.Bin_Op, a, b: bac.Node_ID) -> bac.Node_ID {
+		return lb_retain(p, bac.add_bin_op(&p.ir, "simd.select", op, .V128, a, b, lane = .I8))
+	}
+	zero := vector(p, .Xor, mask, mask)
+	is_zero := vector(p, .Eq, mask, zero)
+	ones := vector(p, .Eq, zero, zero)
+	nonzero := vector(p, .Xor, is_zero, ones)
+	picked := vector(p, .And, vector(p, .Xor, x, y), nonzero)
+	return lb_store_simd_v128(p, vector(p, .Xor, y, picked), type)
 }
 
 lb_emit_simd_extract_bits :: proc(

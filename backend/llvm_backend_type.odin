@@ -552,8 +552,6 @@ lb_write_type_info_fields :: proc(rec: ^lbTypeInfoRecord, t: ^Type) {
 		count: int,
 		image: lbDataImage,
 	) -> lbSymbol {
-		symbol := lb_data_declare(m, checker.alloc_type_array(elem, i64(count)))
-		lb_data_set_image(m, symbol, image)
-		return symbol
+		return lb_data_declare_image(m, checker.alloc_type_array(elem, i64(count)), image)
 	}
 }

@@ -484,25 +484,17 @@ lb_build_builtin_overflow :: proc(
 		negative = lb_emit_comp(p, checker.Token_Lt, x, zero)
 	}
 	if multiply {
-		overflow = lb_builtin_mul_overflow(p, x, y, elem, negative)
+		ok: bool
+		overflow, ok = lb_builtin_mul_overflow_native(p, x, y, value, elem)
+		if !ok do overflow = lb_builtin_mul_overflow(p, x, y, elem, negative)
 	} else if signed {
-		y_negative := lb_emit_comp(p, checker.Token_Lt, y, zero)
-		value_negative := lb_emit_comp(p, checker.Token_Lt, value, zero)
-		y_op := checker.Token_CmpEq if !subtract else checker.Token_NotEq
-		check_y := lb_emit_comp(p, y_op, negative, y_negative)
-		check_value := lb_emit_comp(
-			p,
-			checker.Token_NotEq,
-			negative,
-			value_negative,
-		)
-		overflow = lb_emit_arith(
-			p,
-			checker.Token_And,
-			check_y,
-			check_value,
-			check_y.type,
-		)
+		// Overflow flips the sign of a result whose operands agree in sign
+		// (add) or disagree (subtract).
+		// add: ((x ~ value) & (y ~ value)) < 0, subtract: ((x ~ y) & (x ~ value)) < 0
+		lhs := lb_emit_arith(p, checker.Token_Xor, x, y if subtract else value, elem)
+		rhs := lb_emit_arith(p, checker.Token_Xor, x if subtract else y, value, elem)
+		flipped := lb_emit_arith(p, checker.Token_And, lhs, rhs, elem)
+		overflow = lb_emit_comp(p, checker.Token_Lt, flipped, zero)
 	} else if subtract {
 		overflow = lb_emit_comp(p, checker.Token_Lt, x, y)
 	} else {
@@ -531,6 +523,53 @@ lb_build_builtin_overflow :: proc(
 		lb_emit_conv(p, overflow, type.Tuple.variables[1].type),
 	}
 	return lb_build_struct_value(p, type, raw_data(fields[:]), len(fields))
+}
+
+// Narrow products are exact in 64 bits; a 64-bit one compares its high half.
+lb_builtin_mul_overflow_native :: proc(
+	p: ^lbProcedure,
+	x, y, value: lbValue,
+	elem: ^Type,
+) -> (
+	overflow: lbValue,
+	ok: bool,
+) {
+	core := checker.core_type(elem)
+	size := checker.type_size_of(elem)
+	if !checker.is_type_integer(core) ||
+	   checker.is_type_different_to_arch_endianness(core) ||
+	   size > 8 {
+		return
+	}
+	signed := !checker.is_type_unsigned(core)
+	wide := checker.t_i64 if signed else checker.t_u64
+	if size < 8 {
+		product := lb_emit_arith(
+			p,
+			checker.Token_Mul,
+			lb_emit_conv(p, x, wide),
+			lb_emit_conv(p, y, wide),
+			wide,
+		)
+		narrowed := lb_emit_conv(p, lb_emit_conv(p, product, elem), wide)
+		return lb_emit_comp(p, checker.Token_NotEq, product, narrowed), true
+	}
+
+	ux := lb_emit_transmute(p, x, checker.t_u64)
+	uy := lb_emit_transmute(p, y, checker.t_u64)
+	high := lb_emit_binop(p, .U_Mul_Hi, ux, uy)
+	zero := lb_const_int(p, checker.t_u64, 0)
+	if !signed {
+		return lb_emit_comp(p, checker.Token_NotEq, high, zero), true
+	}
+	// The signed high half subtracts each operand where the other is negative.
+	sign := lb_const_int(p, checker.t_u64, 63)
+	x_mask := lb_emit_binop(p, .Shr, ux, sign)
+	y_mask := lb_emit_binop(p, .Shr, uy, sign)
+	high = lb_emit_binop(p, .Sub, high, lb_emit_binop(p, .And, x_mask, uy))
+	high = lb_emit_binop(p, .Sub, high, lb_emit_binop(p, .And, y_mask, ux))
+	low_sign := lb_emit_binop(p, .Shr, lb_emit_transmute(p, value, checker.t_u64), sign)
+	return lb_emit_comp(p, checker.Token_NotEq, high, low_sign), true
 }
 
 lb_builtin_mul_overflow :: proc(
@@ -672,9 +711,7 @@ lb_emit_builtin_bit_word :: proc(
 		)
 		x = lb_emit_binop(p, .Xor, x, mask)
 	}
-	if id == .BuiltinProc_reverse_bits ||
-	   id == .BuiltinProc_count_leading_zeros ||
-	   id == .BuiltinProc_count_leading_ones {
+	if id == .BuiltinProc_reverse_bits {
 		masks := [?]u64 {
 			0x5555555555555555,
 			0x3333333333333333,
@@ -698,10 +735,12 @@ lb_emit_builtin_bit_word :: proc(
 				lb_const_int(p, checker.t_u64, 64 - width),
 			)
 		}
-		if id == .BuiltinProc_reverse_bits do return x
+		return x
 	}
-	if id != .BuiltinProc_count_ones && id != .BuiltinProc_count_zeros {
-		// x - 1 sets the trailing zeros; the sentinel gives a width-sized count for zero.
+
+	if id == .BuiltinProc_count_trailing_zeros ||
+	   id == .BuiltinProc_count_trailing_ones {
+		// The sentinel bit makes the input nonzero, so the count is the width for zero.
 		if width < 64 {
 			x = lb_emit_binop(
 				p,
@@ -710,12 +749,46 @@ lb_emit_builtin_bit_word :: proc(
 				lb_const_int(p, checker.t_u64, 1 << uint(width)),
 			)
 		}
-		prev := lb_emit_binop(p, .Sub, x, lb_const_int(p, checker.t_u64, 1))
-		inverse := lb_emit_binop(p, .Xor, x, lb_const_int(p, checker.t_u64, -1))
-		x = lb_emit_binop(p, .And, prev, inverse)
+		// bac's Ctz is tzcnt, which decodes as bsf without BMI1; both agree on a
+		// nonzero input, and the zero case is selected explicitly.
+		count := lb_retain(p, bac.add_un_op(&p.ir, "ctz", .Ctz, .I64, x.node))
+		res := lbValue{count, checker.t_u64, false, nil}
+		if width < 64 do return res
+		zero := lb_emit_compare(p, .Eq, x, lb_const_int(p, checker.t_u64, 0))
+		return lb_emit_select(p, zero, lb_const_int(p, checker.t_u64, 64), res)
+	}
+
+	if id == .BuiltinProc_count_leading_zeros ||
+	   id == .BuiltinProc_count_leading_ones {
+		// Smearing the highest set bit down leaves exactly width - clz ones.
+		for shift := i64(1); shift < width; shift <<= 1 {
+			shifted := lb_emit_binop(
+				p,
+				.U_Shr,
+				x,
+				lb_const_int(p, checker.t_u64, shift),
+			)
+			x = lb_emit_binop(p, .Or, x, shifted)
+		}
+		ones := lb_emit_word_popcount(p, x)
+		return lb_emit_binop(p, .Sub, lb_const_int(p, checker.t_u64, width), ones)
+	}
+
+	count := lb_emit_word_popcount(p, x)
+	if id == .BuiltinProc_count_zeros {
+		return lb_emit_binop(p, .Sub, lb_const_int(p, checker.t_u64, width), count)
+	}
+	return count
+}
+
+lb_emit_word_popcount :: proc(p: ^lbProcedure, x: lbValue) -> lbValue {
+	if lb_target_has_feature("popcnt") {
+		count := bac.add_un_op(&p.ir, "popcnt", .Popcnt, .I64, x.node)
+		return {lb_retain(p, count), checker.t_u64, false, nil}
 	}
 
 	// Linux amd64's baseline does not promise POPCNT.
+	x := x
 	masks := [?]u64{0x5555555555555555, 0x3333333333333333, 0x0f0f0f0f0f0f0f0f}
 	for mask_bits, i in masks {
 		mask := lb_const_int(p, checker.t_u64, transmute(i64)mask_bits)
@@ -726,11 +799,25 @@ lb_emit_builtin_bit_word :: proc(
 	}
 	bytes := lb_const_int(p, checker.t_u64, 0x0101010101010101)
 	count := lb_emit_binop(p, .Mul, x, bytes)
-	count = lb_emit_binop(p, .U_Shr, count, lb_const_int(p, checker.t_u64, 56))
-	if id == .BuiltinProc_count_zeros {
-		return lb_emit_binop(p, .Sub, lb_const_int(p, checker.t_u64, width), count)
-	}
-	return count
+	return lb_emit_binop(p, .U_Shr, count, lb_const_int(p, checker.t_u64, 56))
+}
+
+// The resolved feature set is complete before code generation and only read
+// afterwards, so worker threads can query it without locking.
+lb_target_has_feature :: proc(name: string) -> bool {
+	set := &checker.build_context.target_features_set
+	plus: [64]u8
+	minus: [64]u8
+	assert(len(name) < len(plus))
+	plus[0], minus[0] = '+', '-'
+	copy(plus[1:], name)
+	copy(minus[1:], name)
+	plus_name := string(plus[:len(name) + 1])
+	minus_name := string(minus[:len(name) + 1])
+	enabled :=
+		checker.string_set_exists(set, name) ||
+		checker.string_set_exists(set, plus_name)
+	return enabled && !checker.string_set_exists(set, minus_name)
 }
 
 lb_build_builtin_unaligned :: proc(
@@ -742,6 +829,20 @@ lb_build_builtin_unaligned :: proc(
 	elem := checker.type_deref(checker.type_of_expr(args[0]))
 	ptr := lb_build_expr(p, args[0])
 	if lb_builtin_path_ended(p) do return {}
+	// Scalar SSE loads and stores do not require alignment, so a float is
+	// accessed in place instead of through a stack copy.
+	core := checker.core_type(elem)
+	in_place :=
+		checker.is_type_float(core) &&
+		(checker.type_size_of(core) == 4 || checker.type_size_of(core) == 8) &&
+		!checker.is_type_different_to_arch_endianness(core)
+	if in_place && id == .BuiltinProc_unaligned_store {
+		src := lb_build_expr(p, args[1])
+		if lb_builtin_path_ended(p) do return {}
+		lb_emit_store(p, {node = ptr.node, type = elem}, lb_emit_conv(p, src, elem))
+		return {}
+	}
+	if in_place do return lb_emit_load(p, {node = ptr.node, type = elem})
 	len := lb_const_int(p, checker.t_int, checker.type_size_of(elem))
 	if id == .BuiltinProc_unaligned_store {
 		src := lb_build_expr(p, args[1])

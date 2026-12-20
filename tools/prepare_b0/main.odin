@@ -31,6 +31,14 @@ main :: proc() {
 		"byte_lanes_and_powers_of_two",
 		"zero_stores",
 		"rebuild_from_own_fields",
+		"bit_counts",
+		"shift_widths",
+		"overflow_extrema",
+		"switch_trees",
+		"zero_globals",
+		"sret_locals",
+		"location_dedup",
+		"small_array_simd",
 	}
 	for name in smoke_cases {
 		input := join(root, "odinc2", "corpus", name)

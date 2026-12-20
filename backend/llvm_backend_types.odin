@@ -130,6 +130,10 @@ lbModule :: struct {
 	soa_field_sizes_map:                   ck.PtrMap(u64, lbSymbol), // address of the table from intrinsics.type_soa_field_sizes
 	map_info_map:                          ck.PtrMap(u64, lbSymbol), // address of runtime.Map_Info
 	exact_value_compound_literal_addr_map: ck.PtrMap(^ck.Ast, lbSymbol), // Key: Ast_CompoundLit
+	// Caller locations by what determines their name and image, and the
+	// location globals by name; both are guarded by symbols_mutex.
+	location_globals:                      map[lbLocationKey]lbSymbol,
+	location_names:                        map[string][dynamic]u32,
 	elf_procs:                             [dynamic]Elf_Proc,
 	inline_procs:                          [dynamic]lbInlineProc,
 	abi_opt_flags:                         bac.Opt_Flags,
