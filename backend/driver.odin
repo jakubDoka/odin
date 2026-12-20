@@ -57,6 +57,7 @@ dev_only_procs: bool
 dev_inline: bool
 // Comma-separated bac pass names, or "none", replacing the default pass set.
 dev_opt: string
+show_stats: bool
 
 lb_dev_first_matches :: proc(name: string) -> bool {
 	for s in dev_first_procs do if strings.contains(name, s) do return true
@@ -98,6 +99,7 @@ build_object :: proc(
 	_, pool.profile = os.lookup_env("ODINC2_BACKEND_STATS", context.allocator)
 	_, pool.trace = os.lookup_env("ODINC2_BACKEND_TIMELINE", context.allocator)
 	pool.profile = pool.profile || pool.trace
+	pool.show_stats = show_stats
 	m.backend_pool = &pool
 	lb_backend_start(&pool, count)
 	defer lb_backend_destroy(&pool)
@@ -111,7 +113,52 @@ build_object :: proc(
 	defer if pool.profile do pool.timing.elf = time.tick_since(elf_begin)
 	write := lbWriteObject{m = m, path = path}
 	jobs.serial(pool.threads, lb_write_object, &write)
+	if pool.show_stats do jobs.serial(pool.threads, lb_log_worker_stats, &pool)
 	return write.ok
+}
+
+lb_log_worker_stats :: proc(_: int, data: rawptr) {
+	pool := (^lbBackendPool)(data)
+	total: bac.Stats
+	bac.aggregate_effeciency_stats(&total, &pool.serial_worker.stats)
+	for &worker in pool.workers do bac.aggregate_effeciency_stats(&total, &worker.stats)
+	log_stats(&total)
+}
+
+// vendored/odin-son/odinc/main.odin:297-331
+log_stats :: proc(ctx: ^bac.Stats) {
+	padded :: proc(vl: string, width: int) -> string {
+		return strings.concatenate(
+			{
+				vl,
+				strings.repeat(" ", max(width - len(vl), 0), context.temp_allocator),
+			},
+			context.temp_allocator,
+		)
+	}
+
+	max_name_len := 0
+	for enm in reflect.enum_fields_zipped(bac.Efficiency_Stat_Kind) {
+		max_name_len = max(max_name_len, len(enm.name))
+	}
+
+	fmt.eprintfln(
+		"  %s %s %s %s",
+		padded("name", max_name_len),
+		padded("total", 8),
+		padded("ideal", 8),
+		padded("t/i", 8),
+	)
+	for eff, kind in ctx.efficiency {
+		name := reflect.enum_field_names(bac.Efficiency_Stat_Kind)[kind]
+		fmt.eprintfln(
+			"  %s % -8d % -8d % -8f",
+			padded(name, max_name_len),
+			eff.total,
+			eff.ideal,
+			f64(eff.total) / f64(eff.ideal),
+		)
+	}
 }
 
 lb_report_backend_timing :: proc(pool: ^lbBackendPool, elapsed: time.Duration) {

@@ -46,9 +46,14 @@ lb_compact_stencil :: proc(ir: ^bac.Proc, allocator: mem.Allocator) -> bac.Stenc
 	return stencil
 }
 
-lb_mount_writable_stencil :: proc(body: ^lbAbiBodyStorage, stencil: bac.Stencil) -> bac.Proc {
+lb_mount_writable_stencil :: proc(
+	body: ^lbAbiBodyStorage,
+	stencil: bac.Stencil,
+	stats: ^bac.Stats,
+) -> bac.Proc {
 	ir := bac.Proc{node_spec = &ssa.SPEC, mem = &body.graph, temps = &body.temps}
 	bac.mount_stencil(&ir, stencil)
+	ir.stats = stats
 	return ir
 }
 
@@ -263,7 +268,7 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 			if len(graph.calls[id]) != 0 {
 				caller := &work.m.inline_procs[id]
 				caller_weight := lb_inline_weight_category(caller.stencil.weight)
-				ir := lb_mount_writable_stencil(body, caller.stencil)
+				ir := lb_mount_writable_stencil(body, caller.stencil, lb_worker_stats(pool))
 				defer lb_abi_reset_body_storage(body)
 
 				changed := false
@@ -412,7 +417,7 @@ emit_inline_proc :: proc(
 	saved := &m.inline_procs[id]
 	ft := lbFunctionType{ccid = saved.ccid}
 	p := lbProcedure{
-		ir        = lb_mount_writable_stencil(body, saved.stencil),
+		ir        = lb_mount_writable_stencil(body, saved.stencil, lb_worker_stats(m.backend_pool)),
 		allocator = arna.allocator(&body.meta),
 		params    = saved.params,
 		finished  = true,

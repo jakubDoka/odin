@@ -21,6 +21,7 @@ Command_Flags :: struct {
 	dev_inline:                bool `usage:"Inline direct calls after lowering all procedures"`,
 	dev_opt:                   string `usage:"Replace the bac pass set: comma-separated Opt_Flag names (Sccp,Local_Peeps,Mem_Opt,Loop_Opt,Widen,Inline) or none"`,
 	unsupported:               string,
+	show_stats:                bool `usage:"Print bac's optimisation statistics to stderr after writing the object"`,
 	file:                      bool,
 	no_entry_point:            bool,
 	target:                    string,
@@ -153,9 +154,10 @@ run :: proc(args: []string) -> int {
 	   options.dev_only_procs ||
 	   options.dev_inline ||
 	   options.dev_opt != "" ||
-	   options.unsupported != "" {
+	   options.unsupported != "" ||
+	   options.show_stats {
 		fmt.eprintln(
-			"-build-mode, -out, -plain-atomics, -odin-swiftself, -dev-first-proc, -dev-only-procs, -dev-inline, -dev-opt and -unsupported are build flags",
+			"-build-mode, -out, -plain-atomics, -odin-swiftself, -dev-first-proc, -dev-only-procs, -dev-inline, -dev-opt, -unsupported and -show-stats are build flags",
 		)
 		return 1
 	}
@@ -224,6 +226,7 @@ run :: proc(args: []string) -> int {
 		backend.dev_only_procs = options.dev_only_procs
 		backend.dev_inline = options.dev_inline
 		backend.dev_opt = options.dev_opt
+		backend.show_stats = options.show_stats
 		if !backend.build_object(
 			c,
 			out,

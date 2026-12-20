@@ -97,6 +97,8 @@ lb_begin_graph :: proc(
 	p.address_info = make(map[bac.Node_ID]lbAddressInfo, allocator)
 	p.compound_locals = make(map[^checker.Ast]lbAddr, allocator)
 	p.root_mem = ssa.start_proc(&p.ir, graph, temps)
+	// NOTE: tools/backend-spike builds procedures without a module
+	if p.module != nil do p.ir.stats = lb_worker_stats(p.module.backend_pool)
 	p.entry = lb_create_block(p, "entry")
 	p.entry.started = true
 	p.entry.head, p.entry.ctrl = p.ir.entry, p.ir.entry

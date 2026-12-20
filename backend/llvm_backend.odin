@@ -1856,6 +1856,8 @@ lb_generate_procedures :: proc(gen: ^lbGenerator, do_threading: bool) {
 lb_generate_queued_procedures_worker_proc :: proc(data: rawptr) -> int {
 	m := cast(^lbModule)data
 	if len(dev_first_procs) != 0 {
+		// Only the selected procedures are counted, not the startup code lowered before them.
+		if dev_only_procs && m.backend_pool.show_stats do lb_clear_worker_stats(m.backend_pool)
 		lowered := 0
 		seen := make(map[^lbProcedure]bool, 16, m.allocator)
 		// Rescan so matches queued while lowering others are picked up too.
@@ -2097,6 +2099,8 @@ lb_generate_code :: proc(gen: ^lbGenerator) -> bool {
 	if pool.profile do begin = time.tick_now()
 	jobs.serial(pool.threads, prelude, gen)
 	if pool.threads > 1 {
+		// Only the selected procedures are counted, not the startup code the prelude lowered.
+		if dev_only_procs && pool.show_stats do lb_clear_worker_stats(pool)
 		if pool.profile do pool.work_begin = time.tick_now()
 		jobs.run(pool.threads, lb_backend_run_worklist, m)
 		if pool.profile do pool.timing.lowering = time.tick_since(pool.work_begin)
@@ -2107,6 +2111,7 @@ lb_generate_code :: proc(gen: ^lbGenerator) -> bool {
 	}
 	if m.dev_only_lowered != 0 {
 		fmt.eprintfln("odinc2: lowered %d matching procedures; no object written", m.dev_only_lowered)
+		if pool.show_stats do jobs.serial(pool.threads, lb_log_worker_stats, pool)
 		os.exit(0)
 	}
 	if .Inline in m.abi_opt_flags do lb_inline_and_optimize(m)

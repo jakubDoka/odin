@@ -1,6 +1,7 @@
 package backend
 
 import "../checker"
+import "../vendored/odin-son/bac"
 import "../vendored/odin-son/utils/arna"
 import "base:runtime"
 import "core:container/priority_queue"
@@ -22,6 +23,7 @@ lbBackendPool :: struct {
 	emission:    lbAbiEmitStorage,
 	profile:     bool,
 	trace:       bool,
+	show_stats:  bool,
 	work_begin:  time.Tick,
 	timing:      lbBackendTiming,
 }
@@ -34,6 +36,8 @@ lbBackendWorker :: struct {
 	emission:      lbAbiEmitStorage,
 	free_bodies:   ^lbAbiBodyStorage,
 	bodies_created: int,
+	// bac counts into the stats of each Proc without synchronisation, so every worker has its own.
+	stats:         bac.Stats,
 }
 
 @(private, thread_local) lb_backend_worker: ^lbBackendWorker
@@ -313,6 +317,18 @@ lb_backend_run_worklist :: proc(index: int, data: rawptr) {
 		}
 		lb_worklist_finish(work, task)
 	}
+}
+
+lb_worker_stats :: proc(pool: ^lbBackendPool) -> ^bac.Stats {
+	if !pool.show_stats do return nil
+	worker := lb_backend_worker
+	if worker == nil do worker = &pool.serial_worker
+	return &worker.stats
+}
+
+lb_clear_worker_stats :: proc(pool: ^lbBackendPool) {
+	pool.serial_worker.stats = {}
+	for &worker in pool.workers do worker.stats = {}
 }
 
 lb_backend_take_body :: proc(pool: ^lbBackendPool) -> ^lbAbiBodyStorage {
