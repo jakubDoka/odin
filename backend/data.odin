@@ -3,7 +3,6 @@ package backend
 import "../checker"
 import "core:sync"
 import "../vendored/odin-son/bac"
-import "core:fmt"
 import "core:strings"
 
 lbDataImage :: struct {
@@ -110,14 +109,9 @@ lb_data_declare :: proc(
 	defer lb_unlock_symbols(m)
 	assert(len(m.elf_data) < int(ELF_LIBCALL_BASE))
 	context.allocator = m.allocator
-	name := name
-	if name == "" {
-		assert(binding == .Local)
-		name = fmt.aprintf("__$data-%d", m.global_array_index)
-		m.global_array_index += 1
-	} else {
-		name = strings.clone(name)
-	}
+	// An anonymous item is named once `lb_canonical_symbols` orders it.
+	assert(name != "" || binding == .Local)
+	name := strings.clone(name)
 
 	symbol := lbSymbol{.Data, u32(len(m.elf_data)), t, thread_local}
 	item := Elf_Data {

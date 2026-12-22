@@ -115,7 +115,6 @@ lbModule :: struct {
 
 	// This is Set if this module defines type info entries
 	type_info_members:                     ^lbTypeInfoMembers,
-	global_array_index:                    u32,
 	values:                                ck.PtrMap(^ck.Entity, lbSymbol),
 	members:                               ck.StringMap(lbSymbol),
 	procedures:                            ck.StringMap(^lbProcedure),
