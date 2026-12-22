@@ -3794,9 +3794,7 @@ lb_get_soa_split_using_variable :: proc(
 	e: ^checker.Entity,
 ) -> lbAddr {
 	parent := e.using_parent
-	if lb_trap_thread_local_access(p, parent) {
-		return {type = e.type}
-	}
+	lb_check_thread_local_access(p, parent, {})
 	sel := checker.lookup_field(
 		parent.type,
 		checker.entity_interned_name(e),
@@ -3836,9 +3834,7 @@ lb_get_using_variable :: proc(p: ^lbProcedure, e: ^checker.Entity) -> lbValue {
 	)
 	interned := checker.entity_interned_name(e)
 	parent := e.using_parent
-	if lb_trap_thread_local_access(p, parent) {
-		return {type = checker.alloc_type_pointer(e.type)}
-	}
+	lb_check_thread_local_access(p, parent, {})
 	sel := checker.lookup_field(parent.type, interned, false)
 	assert(sel.entity != nil)
 	pv := checker.map_get(&p.values, parent)
@@ -3897,9 +3893,11 @@ lb_build_addr_from_entity :: proc(
 	expr: ^checker.Ast,
 ) -> lbAddr {
 	assert(e != nil)
-	if lb_trap_thread_local_access(p, e) {
-		return {type = e.type}
-	}
+	lb_check_thread_local_access(
+		p,
+		e,
+		checker.ast_token(expr).pos if expr != nil else checker.TokenPos{},
+	)
 	if e.kind == checker.Entity_Constant {
 		t := checker.default_type(checker.type_of_expr(expr))
 		return lb_emit_const_address(

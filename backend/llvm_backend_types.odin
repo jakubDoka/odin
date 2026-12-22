@@ -103,6 +103,8 @@ lbModule :: struct {
 	unsupported_diagnostics:               [dynamic]lbUnsupportedDiagnostic,
 	unsupported_seen:                      map[lbUnsupportedDiagnostic]struct{},
 	unsupported_mutex:                     sync.Mutex,
+	// Uses of thread-local storage without -plain-atomics; errors.
+	plain_atomics_errors:                  map[lbUnsupportedDiagnostic]struct{},
 
 	// Upstream values_mutex protects the entity and name maps.
 	values_mutex:                          sync.RW_Mutex,

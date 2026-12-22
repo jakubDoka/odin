@@ -1233,10 +1233,9 @@ lb_build_builtin_proc :: proc(
 	case .BuiltinProc_unaligned_load, .BuiltinProc_unaligned_store:
 		return lb_build_builtin_unaligned(p, expr, id)
 
-	case .BuiltinProc_atomic_thread_fence, .BuiltinProc_atomic_signal_fence:
-		if p.module.gen != nil && p.module.gen.plain_atomics do return {}
-		return lb_unsupported_builtin(p, expr, tv.type, id, .Atomic_Fence)
-	case .BuiltinProc_atomic_load,
+	case .BuiltinProc_atomic_thread_fence,
+	     .BuiltinProc_atomic_signal_fence,
+	     .BuiltinProc_atomic_load,
 	     .BuiltinProc_atomic_load_explicit,
 	     .BuiltinProc_atomic_store,
 	     .BuiltinProc_atomic_store_explicit,
@@ -1258,10 +1257,7 @@ lb_build_builtin_proc :: proc(
 	     .BuiltinProc_atomic_compare_exchange_strong_explicit,
 	     .BuiltinProc_atomic_compare_exchange_weak,
 	     .BuiltinProc_atomic_compare_exchange_weak_explicit:
-		if p.module.gen == nil || !p.module.gen.plain_atomics {
-			return lb_unsupported_builtin(p, expr, tv.type, id, .Atomic)
-		}
-		return lb_build_builtin_plain_atomic(p, args, tv.type, id)
+		return lb_build_builtin_atomic(p, expr, tv.type, id)
 
 	case .BuiltinProc_type_equal_proc:
 		symbol := lb_equal_proc_for_type(p.module, checker.type_of_expr(args[0]))
