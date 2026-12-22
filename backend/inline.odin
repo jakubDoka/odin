@@ -88,7 +88,6 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 		m:                            ^lbModule,
 		graph:                        Call_Graph,
 		queue:                        lbReadyQueue,
-		remaining:                    []int,
 		stats:                        []Inline_Stats,
 		parallel:                     bool,
 		count:                        int,
@@ -177,8 +176,9 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 				graph.callers[ref.id].allocator = context.allocator
 				append(&graph.callers[ref.id], u32(id))
 			}
+			// Symbol ids follow the order threads declared them in; the nodes come
+			// from lowering one body and are the same in every build.
 			slice.sort_by(calls, proc(a, b: bac.Sym_Ref) -> bool {
-				if a.id != b.id do return a.id < b.id
 				return a.node < b.node
 			})
 			graph.calls[id] = calls
@@ -190,7 +190,6 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 
 		// Members of one component never inline each other, so each is a separate item.
 		work.queue.ids = make([]int, count)
-		work.remaining = make([]int, count)
 		for &component, id in graph.components {
 			for member in component.members {
 				for caller in graph.callers[member] {
@@ -205,7 +204,6 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 				for member in component.members do lb_ready_push(&work.queue, int(member))
 			}
 		}
-		for callers, id in graph.callers do work.remaining[id] = len(callers)
 		if work.parallel {
 			work.queue.emit_left = work.stencil_count
 			priority_queue.init(
@@ -283,12 +281,11 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 
 					forced := hint == checker.ProcInlining_inline ||
 					          callee.inlining == checker.ProcInlining_inline
-					calls_left := &work.remaining[ref.id]
 					if !forced {
 						if callee.stencil.weight > 1000 do continue
-						count: int
-						if work.parallel do count = sync.atomic_load_explicit(calls_left, .Relaxed)
-						else do count = calls_left^
+						// The call sites before any inlining: how many are left at a given
+						// moment depends on which callers other threads got to first.
+						count := len(graph.callers[ref.id])
 						callee_weight := lb_inline_weight_category(callee.stencil.weight * count)
 						if !lb_inline_weight_can_merge(caller_weight, callee_weight) && count > 1 {
 							continue
@@ -301,13 +298,6 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 					if bac.get_inputs(&ir, ref.node)[0] == 0 do continue
 					assert(node.itype == .Call && len(callee.stencil.mem) != 0)
 					ssa.inline_call(&ir, ref.node, callee.stencil)
-					if work.parallel {
-						old_count := sync.atomic_sub_explicit(calls_left, 1, .Relaxed)
-						assert(old_count > 0)
-					} else {
-						assert(calls_left^ > 0)
-						calls_left^ -= 1
-					}
 					stats.count += 1
 					changed = true
 				}
