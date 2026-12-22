@@ -16,7 +16,6 @@ init_global_thread_pool :: proc() {
 check_defines :: proc(bc: ^BuildContext, c: ^Checker) {
 	for entry in bc.defined_values.entries {
 		name := entry.key
-		if name == "ODINC2_PLAIN_ATOMICS" do continue
 		found := false
 		for &def in c.info.defineables {
 			if def.name == name {

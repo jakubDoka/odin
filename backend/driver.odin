@@ -45,7 +45,7 @@ lb_emit_c_scalar_call :: proc(
 	)
 	id := u32(len(m.elf_procs))
 	append(&m.elf_procs, Elf_Proc{name = name, binding = .Undefined})
-	lb_add_member(m, name, {.Proc, id, type})
+	lb_add_member(m, name, {kind = .Proc, id = id, type = type})
 	lb_unlock_symbols(m)
 	return lb_emit_call(p, id, args, result, imported = true)
 }
@@ -67,7 +67,7 @@ lb_dev_first_matches :: proc(name: string) -> bool {
 build_object :: proc(
 	c: ^checker.Checker,
 	path: string,
-	plain_atomics, unsupported_error: bool,
+	unsupported_error: bool,
 	thread_count: int,
 	odin_swiftself := false,
 ) -> bool {
@@ -77,7 +77,6 @@ build_object :: proc(
 	defer arna.deinit_scratch()
 
 	gen := lbGenerator {
-		plain_atomics     = plain_atomics,
 		unsupported_error = unsupported_error,
 		odin_swiftself    = odin_swiftself,
 	}

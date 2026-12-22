@@ -256,7 +256,11 @@ lb_emit_symbol_value :: proc(p: ^lbProcedure, symbol: lbSymbol) -> lbValue {
 		node := bac.add_proc_addr(&p.ir, "proc", symbol.id)
 		return {lb_retain(p, node), symbol.type, false, nil}
 	case .Data:
-		global := bac.add_global(&p.ir, "global", symbol.id)
+		global := bac.add_global(
+			&p.ir,
+			"global",
+			{idx = symbol.id, thread_local = symbol.thread_local},
+		)
 		node := bac.add_global_addr(&p.ir, "address", global)
 		return {
 			lb_retain(p, node),

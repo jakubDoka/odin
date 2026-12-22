@@ -14,7 +14,6 @@ Command_Flags :: struct {
 	pkg:                       string `args:"pos=0,required"`,
 	build_mode:                string,
 	out:                       string,
-	plain_atomics:             bool,
 	odin_swiftself:            bool `usage:"Pass the Odin context in R13 instead of using the pinned Odin ABI"`,
 	dev_first_proc:            [dynamic]string `usage:"Lower procedures whose name contains this before all others (repeatable)"`,
 	dev_only_procs:            bool `usage:"With -dev-first-proc, stop after lowering the matching procedures, before inlining; writes no object"`,
@@ -148,7 +147,6 @@ run :: proc(args: []string) -> int {
 		}
 	} else if options.build_mode != "" ||
 	   options.out != "" ||
-	   options.plain_atomics ||
 	   options.odin_swiftself ||
 	   len(options.dev_first_proc) != 0 ||
 	   options.dev_only_procs ||
@@ -157,7 +155,7 @@ run :: proc(args: []string) -> int {
 	   options.unsupported != "" ||
 	   options.show_stats {
 		fmt.eprintln(
-			"-build-mode, -out, -plain-atomics, -odin-swiftself, -dev-first-proc, -dev-only-procs, -dev-inline, -dev-opt, -unsupported and -show-stats are build flags",
+			"-build-mode, -out, -odin-swiftself, -dev-first-proc, -dev-only-procs, -dev-inline, -dev-opt, -unsupported and -show-stats are build flags",
 		)
 		return 1
 	}
@@ -230,7 +228,6 @@ run :: proc(args: []string) -> int {
 		if !backend.build_object(
 			c,
 			out,
-			options.plain_atomics,
 			options.unsupported == "error",
 			thread_count,
 			options.odin_swiftself,
@@ -401,10 +398,6 @@ apply_flags :: proc(
 		}
 		checker.map_set(&bc.defined_values, key, value)
 	}
-	if options.plain_atomics {
-		checker.map_set(&bc.defined_values, "ODINC2_PLAIN_ATOMICS", "true")
-	}
-
 	if options.target != "" {
 		for named in checker.named_targets {
 			if strings.equal_fold(options.target, named.name) {

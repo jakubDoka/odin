@@ -102,7 +102,7 @@ lb_build_builtin_x86_query :: proc(
 			&m.elf_procs,
 			Elf_Proc{name = name, binding = .Local, out = {code = code}},
 		)
-		lb_add_member(m, name, {.Proc, symbol, helper})
+		lb_add_member(m, name, {kind = .Proc, id = symbol, type = helper})
 	}
 	lb_unlock_symbols(m)
 

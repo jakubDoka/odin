@@ -12,7 +12,6 @@ lbUnsupportedFeature :: enum {
 	Must_Tail,
 	Foreign_ABI,
 	Atomic,
-	Thread_Local,
 	Volatile,
 	Non_Temporal,
 	SIMD,
@@ -36,7 +35,6 @@ lb_unsupported_feature_names := [lbUnsupportedFeature]string {
 	.Must_Tail       = "#must_tail",
 	.Foreign_ABI     = "foreign ABI",
 	.Atomic          = "16-byte atomic operation",
-	.Thread_Local    = "thread-local storage",
 	.Volatile        = "volatile memory access",
 	.Non_Temporal    = "non-temporal memory access",
 	.SIMD            = "SIMD operation",
@@ -90,69 +88,10 @@ lb_report_unsupported :: proc(m: ^lbModule) -> bool {
 		if diagnostic.detail != "" do fmt.eprintf(" (%s)", diagnostic.detail)
 		fmt.eprintf("%s\n", suffix)
 	}
-	return(
-		lb_report_plain_atomics_errors(m) &&
-		(!strict || len(m.unsupported_diagnostics) == 0) \
-	)
-}
-
-// Uses of thread-local storage without -plain-atomics, reported as ordinary
-// compile errors once lowering is done.
-lb_report_plain_atomics_errors :: proc(m: ^lbModule) -> bool {
-	if len(m.plain_atomics_errors) == 0 do return true
-	// The frontend printed its warnings already; this drops them, so that
-	// print_all_errors prints only the errors below.
-	if checker.errors_already_printed do checker.print_all_errors()
-	diagnostics := make(
-		[dynamic]lbUnsupportedDiagnostic,
-		0,
-		len(m.plain_atomics_errors),
-		m.allocator,
-	)
-	for diagnostic in m.plain_atomics_errors do append(&diagnostics, diagnostic)
-	// Workers record in any order; sort for a deterministic report.
-	slice.sort_by(diagnostics[:], lb_unsupported_diagnostic_less)
-	for diagnostic in diagnostics {
-		checker.begin_error_block()
-		assert(diagnostic.feature == .Thread_Local)
-		checker.error(
-			diagnostic.pos,
-			"Thread-local storage is not supported by this backend: '%s' is @(thread_local)",
-			diagnostic.detail,
-		)
-		checker.error_line(
-			"\tSuggestion: pass -plain-atomics to lower @(thread_local) variables as globals; this is only valid if the program is single-threaded\n",
-		)
-		checker.end_error_block()
-	}
-	checker.print_all_errors()
-	return false
-}
-
-// Thread-local storage has no bac lowering. Without -plain-atomics each use is
-// an error, but it is still lowered as a global, as with -plain-atomics, so the
-// rest of the procedure is lowered on a live path until the errors are reported.
-lb_error_plain_atomics :: proc(
-	p: ^lbProcedure,
-	feature: lbUnsupportedFeature,
-	pos: checker.TokenPos,
-	detail: string,
-) {
-	m := p.module
-	diagnostic := lbUnsupportedDiagnostic {
-		feature = feature,
-		pos     = lb_unsupported_pos(p, pos),
-		detail  = detail,
-	}
-	sync.mutex_lock(&m.unsupported_mutex)
-	defer sync.mutex_unlock(&m.unsupported_mutex)
-	if m.plain_atomics_errors == nil {
-		m.plain_atomics_errors = make(
-			map[lbUnsupportedDiagnostic]struct{},
-			m.allocator,
-		)
-	}
-	m.plain_atomics_errors[diagnostic] = {}
+	// The backend reports some errors through the checker, e.g. a referenced
+	// foreign @(thread_local).
+	if checker.any_errors() do checker.print_all_errors()
+	return !strict || len(m.unsupported_diagnostics) == 0
 }
 
 lb_unsupported_pos :: proc(
@@ -224,19 +163,4 @@ lb_emit_unsupported_addr :: proc(
 ) -> lbAddr {
 	lb_emit_unsupported(p, feature, pos, detail)
 	return {type = type}
-}
-
-lb_check_thread_local_access :: proc(
-	p: ^lbProcedure,
-	e: ^checker.Entity,
-	pos: checker.TokenPos,
-) {
-	e := checker.strip_entity_wrapping(e)
-	if e == nil ||
-	   e.kind != checker.Entity_Variable ||
-	   e.Variable.thread_local_model == "" ||
-	   p.module.gen.plain_atomics {
-		return
-	}
-	lb_error_plain_atomics(p, .Thread_Local, pos, e.token.string)
 }

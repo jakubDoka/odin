@@ -1596,6 +1596,18 @@ lb_create_global_variable :: proc(m: ^lbModule, var: ^lbGlobalVariable) {
 	context.allocator = m.allocator
 	e := sync.atomic_load(&var.decl.entity)
 	is_foreign, is_export := e.Variable.is_foreign, e.Variable.is_export
+	// Every model is lowered as local-exec: the symbol must be defined in the
+	// executable, which a foreign one may not be.
+	thread_local := e.Variable.thread_local_model != ""
+	if thread_local && is_foreign {
+		// Drops the frontend's printed warnings so that only this error is printed.
+		if checker.errors_already_printed do checker.print_all_errors()
+		checker.error(
+			e.token,
+			"Thread-local storage is not supported by this backend for foreign variables: '%s' is @(thread_local)",
+			e.token.string,
+		)
+	}
 	name := lb_get_entity_name(m, e)
 	binding: Elf_Binding = .Local
 	if is_foreign {
@@ -1610,10 +1622,17 @@ lb_create_global_variable :: proc(m: ^lbModule, var: ^lbGlobalVariable) {
 			m.elf_data[existing.id].binding == .Undefined &&
 			is_foreign,
 		)
+		assert(m.elf_data[existing.id].thread_local == thread_local)
 		var.var = existing
 		var.var.type = e.type
 	} else {
-		var.var = lb_data_declare(m, e.type, name, binding)
+		var.var = lb_data_declare(
+			m,
+			e.type,
+			name,
+			binding,
+			thread_local = thread_local,
+		)
 		if !is_foreign {
 			item := &m.elf_data[var.var.id]
 			item.align = max(item.align, int(e.Variable.custom_align))

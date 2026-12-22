@@ -8,7 +8,7 @@ D=-define:REGALLOC_QUADRATIC_CHECKS=false
 mkdir -p "$OUT"
 
 compile() {
-	timeout -k 5s "$T" "$1" build . -build-mode:obj -plain-atomics $D \
+	timeout -k 5s "$T" "$1" build . -build-mode:obj $D \
 		-thread-count:1 -out:"$2" 2>"$2.log" || {
 		tail -n 20 "$2.log" >&2
 		return 1

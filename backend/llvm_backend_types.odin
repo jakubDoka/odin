@@ -72,9 +72,11 @@ lbAddrMetadata :: struct {
 // Node IDs belong to a procedure. Module-wide references instead name the
 // ELF table entry from which each procedure can materialize its own address.
 lbSymbol :: struct {
-	kind: Elf_Data_Reloc_Kind,
-	id:   u32,
-	type: ^Type, // Pointee type for data, procedure type for text.
+	kind:         Elf_Data_Reloc_Kind,
+	id:           u32,
+	type:         ^Type, // Pointee type for data, procedure type for text.
+	// Data only; mirrors Elf_Data.thread_local so lowering needs no lock.
+	thread_local: bool,
 }
 
 lbTypeInfoMembers :: struct {
@@ -103,8 +105,6 @@ lbModule :: struct {
 	unsupported_diagnostics:               [dynamic]lbUnsupportedDiagnostic,
 	unsupported_seen:                      map[lbUnsupportedDiagnostic]struct{},
 	unsupported_mutex:                     sync.Mutex,
-	// Uses of thread-local storage without -plain-atomics; errors.
-	plain_atomics_errors:                  map[lbUnsupportedDiagnostic]struct{},
 
 	// Upstream values_mutex protects the entity and name maps.
 	values_mutex:                          sync.RW_Mutex,
@@ -146,7 +146,6 @@ lbModule :: struct {
 }
 
 lbGenerator :: struct {
-	plain_atomics:          bool,
 	unsupported_error:      bool,
 	odin_swiftself:         bool,
 	info:                   ^ck.CheckerInfo,

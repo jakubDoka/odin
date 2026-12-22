@@ -2,25 +2,15 @@ package pool
 
 import "../vendored/odin-son/utils/arna"
 import "base:runtime"
-import "core:fmt"
 import "core:mem"
 import "core:sync"
 import "core:sys/posix"
 import "core:thread"
 
 DEFAULT_THREAD_COUNT :: 1
-// odinc2 defines this when it builds with -plain-atomics; such a compiler has no
-// working atomics, so it must never run two threads.
-PLAIN_ATOMICS :: #config(ODINC2_PLAIN_ATOMICS, false)
 
 thread_count :: proc(requested: int) -> (count: int, ok: bool) {
 	count = requested if requested > 0 else DEFAULT_THREAD_COUNT
-	when PLAIN_ATOMICS {
-		if count > 1 {
-			fmt.eprintln("odinc2: this compiler was built with -plain-atomics and cannot use -thread-count above 1")
-			return 1, false
-		}
-	}
 	return count, true
 }
 
@@ -186,9 +176,8 @@ current_thread_index :: proc() -> int {
 // `thread_pool_destroy`, so every compile stage reuses them.
 //
 // A worker count of zero starts no thread: everything runs on the caller, in
-// order. The -plain-atomics compiler relies on this, as it has no real atomics.
+// order.
 thread_pool_init :: proc(pool: ^ThreadPool, worker_count: int, worker_name: string) {
-	when PLAIN_ATOMICS do assert(worker_count == 0, "a -plain-atomics compiler cannot start threads")
 	pool.threads_allocator = permanent_allocator()
 	pool.threads = make([]Thread, worker_count + 1, pool.threads_allocator)
 	pool.thread_context = context

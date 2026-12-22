@@ -2009,11 +2009,6 @@ lb_find_ident :: proc(
 	e: ^checker.Entity,
 	expr: ^checker.Ast,
 ) -> lbValue {
-	lb_check_thread_local_access(
-		p,
-		e,
-		checker.ast_token(expr).pos if expr != nil else checker.TokenPos{},
-	)
 	// NOTE(bill): Bypass the stack copied variable for
 	// direct parameters as there is no need for the direct load
 	if sync.atomic_load(&e.flags) & checker.EntityFlag_Param != 0 {

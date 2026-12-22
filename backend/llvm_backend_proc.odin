@@ -222,7 +222,11 @@ lb_create_procedure :: proc(
 	sync.atomic_store(&entity.code_gen_module, cast(^checker.lbModule)m)
 	if p := lb_lookup_procedure(m, name); p != nil {
 		sync.atomic_store(&entity.code_gen_procedure, cast(^checker.lbProcedure)p)
-		lb_add_entity_symbol(m, entity, {p.value.kind, p.value.id, entity.type})
+		lb_add_entity_symbol(
+			m,
+			entity,
+			{kind = p.value.kind, id = p.value.id, type = entity.type},
+		)
 		if ignore_body || is_foreign || p.body != nil do return p
 	} else if is_foreign && entity.Procedure.foreign_library != nil {
 		lb_add_foreign_library_path(m, entity.Procedure.foreign_library)
@@ -285,7 +289,7 @@ lb_create_dummy_procedure :: proc(
 	p.children.allocator = m.allocator
 	p.type = type
 	p.name = link_name
-	p.value = {.Proc, u32(len(m.elf_procs)), type}
+	p.value = {kind = .Proc, id = u32(len(m.elf_procs)), type = type}
 	p.abi_function_type = new(lbFunctionType)
 	p.abi_function_type^ = lb_abi_function_type(type, m.allocator, m)
 	m.elf_procs.allocator = m.allocator
