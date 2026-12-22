@@ -912,6 +912,82 @@ lb_atomic_result :: proc(
 	return {node, type, false, nil}
 }
 
+// bac's Read and Write are single accesses of a scalar or a 128-bit vector; an
+// other aggregate would need several, which is how LLVM splits it, but bac has
+// no ordering between the parts. The runtime's SIMD scans read a vector, alone
+// or as the only field of an under-aligned struct.
+lb_build_builtin_volatile :: proc(
+	p: ^lbProcedure,
+	expr: ^checker.Ast,
+	type: ^Type,
+	id: checker.BuiltinProcId,
+) -> lbValue {
+	args := expr.CallExpr.args
+	elem := checker.type_deref(checker.type_of_expr(args[0]))
+	is_vector := lb_is_volatile_v128(elem)
+	if !is_vector &&
+	   (lb_type_is_address(elem) || checker.type_size_of(elem) == 0) {
+		return lb_unsupported_builtin(p, expr, type, id, .Volatile)
+	}
+
+	dst := lb_build_expr(p, args[0])
+	if lb_builtin_path_ended(p) do return {}
+	elem = checker.type_deref(dst.type)
+	dt := bac.Node_Datatype.V128 if is_vector else lb_scalar_dt(elem)
+
+	if id == .BuiltinProc_volatile_load {
+		b := lb_current_block(p)
+		value, mem := ssa.make_read(
+			&p.ir,
+			"volatile.load",
+			dt,
+			b.ctrl,
+			b.mem,
+			dst.node,
+		)
+		b.mem = lb_retain(p, mem)
+		value = lb_retain(p, value)
+		if !is_vector do return {value, elem, false, nil}
+
+		slot := lb_add_local_generated(p, elem, false)
+		b = lb_current_block(p)
+		b.mem = lb_retain(
+			p,
+			bac.add_store(&p.ir, "volatile.load", b.ctrl, b.mem, slot.node, value),
+		)
+		return {node = slot.node, type = elem, is_address = true}
+	}
+
+	val := lb_build_expr(p, args[1])
+	if lb_builtin_path_ended(p) do return {}
+	val = lb_emit_conv(p, val, elem)
+	if val.node == 0 && val.static_value != nil {
+		val = lb_materialize_static_value(p, val)
+	}
+	assert(val.node != 0 && val.is_address == is_vector)
+	b := lb_current_block(p)
+	node := val.node
+	if is_vector {
+		node = lb_retain(
+			p,
+			ssa.add_load(&p.ir, "volatile.store", .V128, b.ctrl, b.mem, node),
+		)
+	}
+	b.mem = lb_retain(
+		p,
+		bac.add_write(&p.ir, "volatile.store", b.ctrl, b.mem, dst.node, node),
+	)
+	return {}
+
+	lb_is_volatile_v128 :: proc(type: ^Type) -> bool {
+		t := checker.base_type(type)
+		if t.kind == .Type_Struct && len(t.Struct.fields) == 1 {
+			t = t.Struct.fields[0].type
+		}
+		return lb_is_simd_v128(t) && checker.type_size_of(type) == 16
+	}
+}
+
 lb_build_builtin_atomic :: proc(
 	p: ^lbProcedure,
 	expr: ^checker.Ast,

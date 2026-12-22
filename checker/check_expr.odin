@@ -1,6 +1,5 @@
 package checker
 
-import "core:c/libc"
 import "core:fmt"
 import "core:hash"
 import "core:math"
@@ -2302,12 +2301,7 @@ check_assignment :: proc(
 				on := gb_string_length(op_type_str)
 				tn := gb_string_length(type_str)
 				if on == tn &&
-				   libc.strncmp(
-					   cstring(raw_data(op_type_str.buf)),
-					   cstring(raw_data(type_str.buf)),
-					   libc.size_t(on),
-				   ) ==
-					   0 {
+				   string(op_type_str.buf[:on]) == string(type_str.buf[:on]) {
 					op_pkg := get_package_of_type(operand.type)
 					type_pkg := get_package_of_type(type_)
 					if op_pkg != nil {

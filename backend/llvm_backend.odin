@@ -2072,7 +2072,7 @@ lb_generate_procedure :: proc(m: ^lbModule, p: ^lbProcedure) {
 		if p.entity != nil &&
 		   p.entity.pkg == m.info.runtime_package &&
 		   p.entity.token.string == "cstring_len" {
-			// The runtime's optimized scan requires volatile loads.
+			// The runtime's optimized scan needs simd_min, which is unsupported.
 			arg := p.raw_input_parameters[0]
 			non_nil := lb_create_block(p, "cstring.non_nil")
 			is_nil := lb_create_block(p, "cstring.nil")

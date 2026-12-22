@@ -1381,9 +1381,9 @@ lb_build_builtin_proc :: proc(
 	     .BuiltinProc_wasm_memory_atomic_wait32,
 	     .BuiltinProc_wasm_memory_atomic_notify32:
 		return lb_unsupported_builtin(p, expr, tv.type, id, .Wasm_Intrinsic)
-	case .BuiltinProc_volatile_load,
-	     .BuiltinProc_volatile_store,
-	     .BuiltinProc_mem_zero_volatile:
+	case .BuiltinProc_volatile_load, .BuiltinProc_volatile_store:
+		return lb_build_builtin_volatile(p, expr, tv.type, id)
+	case .BuiltinProc_mem_zero_volatile:
 		return lb_unsupported_builtin(p, expr, tv.type, id, .Volatile)
 	case .BuiltinProc_non_temporal_load, .BuiltinProc_non_temporal_store:
 		return lb_unsupported_builtin(p, expr, tv.type, id, .Non_Temporal)

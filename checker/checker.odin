@@ -1,10 +1,10 @@
 package checker
 
-import "core:c/libc"
 import "core:container/priority_queue"
 import "core:fmt"
 import "core:mem"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -1800,20 +1800,37 @@ init_universal :: proc() {
 			minor: i32
 			revision: i32
 
-			text := make(
-				[]byte,
-				len(build_context.minimum_os_version_string) + 1,
-				temporary_allocator(),
-			)
-			defer delete(text, temporary_allocator())
-			copy(text, build_context.minimum_os_version_string)
-			libc.sscanf(
-				cstring(raw_data(text)),
-				"%d.%d.%d",
-				&major,
-				&minor,
-				&revision,
-			)
+			// Mirrors C `sscanf(s, "%d.%d.%d", ...)`: each `%d` skips leading whitespace and takes an
+			// optionally signed run of decimal digits; scanning stops at the first mismatch, leaving
+			// the remaining components zero. The input is treated as NUL-terminated, like a C string.
+			scan_int :: proc(s: string) -> (value: i32, rest: string, ok: bool) {
+				i := 0
+				for i < len(s) {
+					switch s[i] {
+					case ' ', '\t', '\n', '\v', '\f', '\r':
+						i += 1
+						continue
+					}
+					break
+				}
+				j := i
+				if j < len(s) && (s[j] == '+' || s[j] == '-') {j += 1}
+				k := j
+				for k < len(s) && '0' <= s[k] && s[k] <= '9' {k += 1}
+				if k == j {return 0, s, false}
+				v, _ := strconv.parse_i64_of_base(s[i:k], 10)
+				return i32(v), s[k:], true
+			}
+
+			text := strings.truncate_to_byte(build_context.minimum_os_version_string, 0)
+			scan: {
+				ok: bool
+				if major, text, ok = scan_int(text); !ok {break scan}
+				if len(text) == 0 || text[0] != '.' {break scan}
+				if minor, text, ok = scan_int(text[1:]); !ok {break scan}
+				if len(text) == 0 || text[0] != '.' {break scan}
+				revision, text, ok = scan_int(text[1:])
+			}
 			minimum_os_version = (major * 10000) + (minor * 100) + revision
 		}
 		add_global_constant(
