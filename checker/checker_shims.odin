@@ -1,14 +1,14 @@
 package checker
 
-import "core:fmt"
+import "../host"
 import "core:mem"
 import "core:strings"
 
 debugf :: proc(format: string, args: ..any) {
 	if build_context.show_debug_messages {
 		mutex_lock(&debugf_mutex)
-		fmt.eprintf("[DEBUG] ")
-		fmt.eprintf(format, ..args)
+		host.eprintf("[DEBUG] ")
+		host.eprintf(format, ..args)
 		mutex_unlock(&debugf_mutex)
 	}
 }

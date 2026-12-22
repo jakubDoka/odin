@@ -1,13 +1,12 @@
 package backend
 
+import "../host"
 import "../checker"
 import "base:runtime"
 import "core:fmt"
-import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:sync"
-import "core:time"
 
 // Source: Odin/src/llvm_backend.cpp at 709b1cf51.
 
@@ -2113,24 +2112,24 @@ lb_generate_procedure :: proc(m: ^lbModule, p: ^lbProcedure) {
 lb_generate_code :: proc(gen: ^lbGenerator) -> bool {
 	m := &gen.default_module
 	pool := m.backend_pool
-	begin: time.Tick
-	if pool.profile do begin = time.tick_now()
+	begin: host.Tick
+	if pool.profile do begin = host.tick_now()
 	prelude(gen)
 	if pool.threads > 1 {
 		// Only the selected procedures are counted, not the startup code the prelude lowered.
 		if dev_only_procs && pool.show_stats do lb_clear_worker_stats(pool)
-		if pool.profile do pool.work_begin = time.tick_now()
+		if pool.profile do pool.work_begin = host.tick_now()
 		lb_backend_run_stage(pool, lb_backend_run_worklist, m)
-		if pool.profile do pool.timing.lowering = time.tick_since(pool.work_begin)
+		if pool.profile do pool.timing.lowering = host.tick_since(pool.work_begin)
 		m.dev_only_lowered = pool.worklist.first_done
 		assert(pool.worklist.only_first || len(pool.worklist.awaiting_parent) == 0)
 	} else if pool.profile {
-		pool.timing.lowering = time.tick_since(begin)
+		pool.timing.lowering = host.tick_since(begin)
 	}
 	if m.dev_only_lowered != 0 {
-		fmt.eprintfln("odinc2: lowered %d matching procedures; no object written", m.dev_only_lowered)
+		host.eprintfln("odinc2: lowered %d matching procedures; no object written", m.dev_only_lowered)
 		if pool.show_stats do lb_log_worker_stats(pool)
-		os.exit(0)
+		host.api->exit(0)
 	}
 	if .Inline in m.abi_opt_flags do lb_inline_and_optimize(m)
 	lb_add_foreign_library_paths(gen)
@@ -2144,8 +2143,8 @@ lb_generate_code :: proc(gen: ^lbGenerator) -> bool {
 			lb_backend_worker = &pool.workers[checker.current_thread_index()]
 		}
 		defer lb_backend_worker = nil
-		begin: time.Tick
-		if pool.profile do begin = time.tick_now()
+		begin: host.Tick
+		if pool.profile do begin = host.tick_now()
 		lb_register_module_globals(m)
 		lb_create_global_procedures_and_types(gen, gen.info, false)
 
@@ -2169,11 +2168,11 @@ lb_generate_code :: proc(gen: ^lbGenerator) -> bool {
 		}
 		m.prelude_done = true
 		if pool.threads == 1 {
-			if pool.profile do pool.timing.prelude = time.tick_since(begin)
+			if pool.profile do pool.timing.prelude = host.tick_since(begin)
 			lb_generate_procedures(gen, false)
 		} else {
 			lb_worklist_init(m)
-			if pool.profile do pool.timing.prelude = time.tick_since(begin)
+			if pool.profile do pool.timing.prelude = host.tick_since(begin)
 		}
 	}
 }

@@ -1,18 +1,16 @@
 package backend
 
+import "../host"
 import "../checker"
 import "../vendored/odin-son/bac"
 import "../vendored/odin-son/bac/amd64"
 import "../vendored/odin-son/bac/ssa"
 import "../vendored/odin-son/utils/arna"
-import "core:fmt"
 import "core:mem"
-import "core:os"
 import "core:slice"
 import jobs "../pool"
 import "core:container/priority_queue"
 import "core:sync"
-import "core:time"
 
 lbInlineProc :: struct {
 	stencil:    bac.Stencil,
@@ -58,10 +56,10 @@ lb_mount_writable_stencil :: proc(
 }
 
 lb_inline_and_optimize :: proc(m: ^lbModule) {
-	context.allocator, _ = arna.scrath(m.allocator)
+	context.allocator, _ = host.scratch_begin(m.allocator)
 	pool := m.backend_pool
-	begin: time.Tick
-	if pool.profile do begin = time.tick_now()
+	begin: host.Tick
+	if pool.profile do begin = host.tick_now()
 
 	Component :: struct {
 		members: []u32,
@@ -83,7 +81,7 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 	}
 	Inline_Stats :: struct {
 		count, bytes_delta, peak_delta: int,
-		emit_elapsed, emit_longest:     time.Duration,
+		emit_elapsed, emit_longest:     host.Duration,
 		emit_longest_id:                int,
 	}
 	Inline_Work :: struct {
@@ -96,7 +94,7 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 		count:                        int,
 		stencil_count, stencil_bytes: int,
 		largest_weight:               int,
-		stage_begin:                  time.Tick,
+		stage_begin:                  host.Tick,
 	}
 	work := Inline_Work{
 		m        = m,
@@ -105,19 +103,19 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 	}
 	build_graph(&work)
 	if pool.profile {
-		pool.timing.call_graph = time.tick_since(begin)
-		begin = time.tick_now()
+		pool.timing.call_graph = host.tick_since(begin)
+		begin = host.tick_now()
 	}
 	work.stage_begin = begin
 	lb_backend_run_stage(pool, run_stage, &work)
 	assert(work.queue.finished == work.count)
 	if pool.profile {
-		pool.timing.inline = time.tick_since(begin)
-		begin = time.tick_now()
+		pool.timing.inline = host.tick_since(begin)
+		begin = host.tick_now()
 	}
 	if !work.parallel do lb_emit_inline_procs(m)
 	if pool.profile {
-		pool.timing.emission = time.tick_since(begin)
+		pool.timing.emission = host.tick_since(begin)
 		for stats in work.stats {
 			pool.timing.emission_worker_time += stats.emit_elapsed
 			if stats.emit_longest > pool.timing.emission_longest {
@@ -137,8 +135,8 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 	}
 	peak_stencil_bytes = max(peak_stencil_bytes, stencil_bytes)
 	if dev_inline {
-		if _, enabled := os.lookup_env("ODINC2_INLINE_STATS", context.allocator); enabled {
-			fmt.eprintf(
+		if _, enabled := host.api->getenv("ODINC2_INLINE_STATS", context.allocator); enabled {
+			host.eprintf(
 				"odinc2 inline: call sites inlined: %d; procedures with stencils: %d; procedures dropped: 0; peak stencil bytes: %d%s\n",
 				inline_count,
 				work.stencil_count,
@@ -253,10 +251,10 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 			item, kind := lb_ready_pop(queue, work.parallel)
 			if kind == .Done do break
 			if kind == .Emit {
-				begin := time.tick_now()
+				begin := host.tick_now()
 				emit_inline_proc(work.m, item, body, emission)
 				lb_abi_reset_body_storage(body)
-				elapsed := time.tick_since(begin)
+				elapsed := host.tick_since(begin)
 				stats.emit_elapsed += elapsed
 				if elapsed > stats.emit_longest {
 					stats.emit_longest = elapsed
@@ -352,12 +350,12 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 					priority_queue.push(&queue.emit, lbEmitTask{int(id), saved.stencil.weight})
 					if pool.profile && saved.stencil.weight > work.largest_weight {
 						work.largest_weight = saved.stencil.weight
-						pool.timing.largest_ready = time.tick_since(work.stage_begin)
+						pool.timing.largest_ready = host.tick_since(work.stage_begin)
 						pool.timing.largest_name = work.m.elf_procs[id].name
 					}
 				}
 				if queue.finished == len(queue.ids) && pool.profile {
-					pool.timing.scc_done = time.tick_since(work.stage_begin)
+					pool.timing.scc_done = host.tick_since(work.stage_begin)
 				}
 				if pushed || queue.tail != old_tail || queue.finished == len(queue.ids) {
 					sync.cond_broadcast(&queue.ready)

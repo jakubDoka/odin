@@ -1,6 +1,7 @@
 package backend
 
 import "../checker"
+import "../host"
 import "../vendored/odin-son/bac"
 import "../vendored/odin-son/bac/amd64"
 import "../vendored/odin-son/bac/ssa"
@@ -2146,7 +2147,7 @@ lb_emit_call :: proc(
 	imported := false,
 ) -> lbValue {
 	b := lb_current_block(p)
-	context.allocator, _ = arna.scrath(p.allocator)
+	context.allocator, _ = host.scratch_begin(p.allocator)
 	regs := make([dynamic]bac.Node_ID, 0, bac.CALL_PREFIX + len(args))
 	spills := make([dynamic]bac.Node_ID, 0, len(args))
 	append(&regs, b.ctrl, b.mem, bac.find_or_create_node(&p.ir, .Sym))
@@ -2226,7 +2227,7 @@ lb_emit_proc_code :: proc(
 	mode: bac.Regalloc_Mode,
 ) -> bac.Codegen_Output {
 	assert(p.finished && p.ir.node_spec == &ssa.SPEC)
-	context.allocator, _ = arna.scrath(p.allocator)
+	context.allocator, _ = host.scratch_begin(p.allocator)
 	p.ir.node_spec = &amd64.SPEC
 	bac.apply_peeps({prc = &p.ir})
 	bac.compact(&p.ir)

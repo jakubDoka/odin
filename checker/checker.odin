@@ -1,5 +1,6 @@
 package checker
 
+import "../host"
 import "core:container/priority_queue"
 import "core:fmt"
 import "core:mem"
@@ -7,7 +8,6 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
-import "core:time"
 import "core:unicode/utf8"
 
 DEBUG_CHECK_ALL_PROCEDURES :: true
@@ -1163,9 +1163,9 @@ get_runtime_package :: proc(info: ^CheckerInfo) -> ^AstPackage {
 	defer delete(path, a)
 	found := find_package_by_path(info, path)
 	if found == nil {
-		fmt.eprintf("Name: %s\n", name)
-		fmt.eprintf("Fullpath: %s\n", path)
-		for entry in info.packages.entries {fmt.eprintf("%s\n", entry.key)}
+		host.eprintf("Name: %s\n", name)
+		host.eprintf("Fullpath: %s\n", path)
+		for entry in info.packages.entries {host.eprintf("%s\n", entry.key)}
 		fmt.assertf(found != nil, "Missing core package %s", name)
 	}
 	return found^
@@ -1179,9 +1179,9 @@ get_core_package :: proc(info: ^CheckerInfo, name: string) -> ^AstPackage {
 	defer delete(path, a)
 	found := find_package_by_path(info, path)
 	if found == nil {
-		fmt.eprintf("Name: %s\n", name)
-		fmt.eprintf("Fullpath: %s\n", path)
-		for entry in info.packages.entries {fmt.eprintf("%s\n", entry.key)}
+		host.eprintf("Name: %s\n", name)
+		host.eprintf("Fullpath: %s\n", path)
+		for entry in info.packages.entries {host.eprintf("%s\n", entry.key)}
 		fmt.assertf(found != nil, "Missing core package %s", name)
 	}
 	return found^
@@ -1418,7 +1418,7 @@ add_global_type_name :: proc(
 // gb_internal i64 odin_compile_timestamp(void)
 odin_compile_timestamp :: proc() -> i64 {
 	us_after_1601 :=
-		time.to_unix_nanoseconds(time.now()) / 1000 + 11644473600000000
+		host.api->time_now() / 1000 + 11644473600000000
 	us_after_1970 := us_after_1601 - 11644473600000000
 	ns_after_1970 := us_after_1970 * 1000
 	return ns_after_1970
@@ -3122,7 +3122,7 @@ check_procedure_later_ProcInfo :: proc(c: ^Checker, info: ^ProcInfo) {
 		type_string := type_to_string(e.type)
 		if build_context.show_debug_messages {
 			mutex_lock(&debugf_mutex)
-			fmt.eprintf(
+			host.eprintf(
 				"[DEBUG] CHECK PROCEDURE LATER! %s :: %s {...}\n",
 				e.token.string,
 				strings.to_string(type_string),
@@ -6847,9 +6847,9 @@ check_add_import_decl :: proc(ctx: ^CheckerContext, decl: ^Ast) {
 		if found == nil {
 			for entry in pkgs.entries {
 				pkg := entry.value
-				fmt.eprintf("%s\n", pkg.fullpath)
+				host.eprintf("%s\n", pkg.fullpath)
 			}
-			fmt.eprintf("%s\n", token_pos_to_string(token.pos))
+			host.eprintf("%s\n", token_pos_to_string(token.pos))
 			fmt.panicf("Unable to find scope for package: %s", id.fullpath)
 		} else {
 			pkg := found^
@@ -7661,13 +7661,13 @@ calculate_global_init_order_worker :: proc(data: rawptr) -> int {
 	}
 
 	if false {
-		fmt.printf("Variable Initialization Order:\n")
+		host.printf("Variable Initialization Order:\n")
 		for i in 0 ..< len(info.variable_init_order) {
 			d := info.variable_init_order[i]
 			e := sync.atomic_load(&d.entity)
-			fmt.printf("\t'%s' %d\n", e.token.string, u64(e.order_in_src))
+			host.printf("\t'%s' %d\n", e.token.string, u64(e.order_in_src))
 		}
-		fmt.printf("\n")
+		host.printf("\n")
 	}
 	return 0
 

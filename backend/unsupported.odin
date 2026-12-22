@@ -1,7 +1,7 @@
 package backend
 
+import "../host"
 import "../checker"
-import "core:fmt"
 import "core:strings"
 import "core:slice"
 import "core:sync"
@@ -79,14 +79,14 @@ lb_report_unsupported :: proc(m: ^lbModule) -> bool {
 		   checker.get_file_path_string(pos.file_id) != "" {
 			location = string(checker.token_pos_to_string(pos))
 		}
-		fmt.eprintf(
+		host.eprintf(
 			"%s %s: unsupported %s",
 			location,
 			severity,
 			lb_unsupported_feature_names[diagnostic.feature],
 		)
-		if diagnostic.detail != "" do fmt.eprintf(" (%s)", diagnostic.detail)
-		fmt.eprintf("%s\n", suffix)
+		if diagnostic.detail != "" do host.eprintf(" (%s)", diagnostic.detail)
+		host.eprintf("%s\n", suffix)
 	}
 	// The backend reports some errors through the checker, e.g. a referenced
 	// foreign @(thread_local).

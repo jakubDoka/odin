@@ -1,9 +1,9 @@
 package checker
 
+import "../host"
 import "core:fmt"
 import "core:hash"
 import "core:math"
-import "core:mem"
 import "core:slice"
 import "core:strings"
 import "core:sync"
@@ -9810,10 +9810,10 @@ check_call_arguments_proc_group :: proc(
 	lhs_count := -1
 	variadic_index: i32 = -1
 
-	arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&arena, heap_allocator(), heap_allocator())
-	defer mem.dynamic_arena_destroy(&arena)
-	context.temp_allocator = mem.dynamic_arena_allocator(&arena)
+	// Nothing allocated here outlives the call. Passing the outer temporary
+	// allocator makes a nested group take the other scratch arena, so growing
+	// a container of the enclosing group never lands in memory this scope frees.
+	context.temp_allocator, _ = host.scratch_begin(context.temp_allocator)
 
 	positional_operands := make([dynamic]Operand, 0, 0, temporary_allocator())
 	named_operands := make([dynamic]Operand, 0, 0, temporary_allocator())

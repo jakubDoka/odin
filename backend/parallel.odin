@@ -1,14 +1,13 @@
 package backend
 
 import "../checker"
+import "../host"
+import jobs "../pool"
 import "../vendored/odin-son/bac"
 import "../vendored/odin-son/utils/arna"
-import "base:runtime"
 import "core:container/priority_queue"
 import "core:mem"
 import "core:sync"
-import "core:sys/linux"
-import "core:time"
 
 /// The backend runs on the global thread pool. Serial work runs on the main
 /// thread (thread 0); with `threads` above one a parallel stage is one task per
@@ -26,14 +25,14 @@ lbBackendPool :: struct {
 	profile:     bool,
 	trace:       bool,
 	show_stats:  bool,
-	work_begin:  time.Tick,
+	work_begin:  host.Tick,
 	timing:      lbBackendTiming,
 }
 
 lbBackendWorker :: struct {
-	permanent:     mem.Dynamic_Arena,
+	permanent:     arna.Allocator,
 	temporary:     arna.Allocator,
-	busy:          time.Duration,
+	busy:          host.Duration,
 	spans:         [dynamic]lbBackendSpan,
 	emission:      lbAbiEmitStorage,
 	free_bodies:   ^lbAbiBodyStorage,
@@ -57,17 +56,16 @@ lb_unlock_symbols :: proc(m: ^lbModule) {
 }
 
 lbBackendTiming :: struct {
-	prelude, lowering, serial_tail:                        time.Duration,
-	call_graph, inline, emission, elf:                       time.Duration,
-	emission_worker_time, emission_longest:                  time.Duration,
-	largest_ready, scc_done:                                 time.Duration,
+	prelude, lowering, serial_tail:                        host.Duration,
+	call_graph, inline, emission, elf:                       host.Duration,
+	emission_worker_time, emission_longest:                  host.Duration,
+	largest_ready, scc_done:                                 host.Duration,
 	emission_longest_name, largest_name:                     string,
-	work_largest_finish:                                     time.Duration,
-	work_largest_cpu_begin, work_largest_cpu_end:            u32,
+	work_largest_finish:                                     host.Duration,
 }
 
 lbBackendSpan :: struct {
-	begin, end: time.Duration,
+	begin, end: host.Duration,
 }
 
 lbProcedureWorklist :: struct {
@@ -109,26 +107,27 @@ lb_backend_start :: proc(pool: ^lbBackendPool, count: int) {
 	assert(count == checker.thread_pool_thread_count(&checker.global_thread_pool))
 	pool.threads = count
 	if count == 1 do return
-	heap := runtime.heap_allocator()
+	heap := host.api.allocator
 	pool.workers = make([]lbBackendWorker, count, heap)
 	for &worker in pool.workers {
 		worker.spans.allocator = heap
-		mem.dynamic_arena_init(&worker.permanent, heap, heap)
-		err := arna.init(&worker.temporary, 1 << 30)
+		err := host.arena_init(&worker.permanent, jobs.PERMANENT_ARENA_RESERVE)
+		assert(err == nil)
+		err = host.arena_init(&worker.temporary, 1 << 30)
 		assert(err == nil)
 	}
 }
 
 lb_backend_destroy :: proc(pool: ^lbBackendPool) {
-	heap := runtime.heap_allocator()
+	heap := host.api.allocator
 	destroy_bodies(&pool.serial_worker, heap)
 	lb_abi_destroy_emit_storage(&pool.emission)
 	for &worker in pool.workers {
 		delete(worker.spans)
 		destroy_bodies(&worker, heap)
 		lb_abi_destroy_emit_storage(&worker.emission)
-		arna.destroy(&worker.temporary)
-		mem.dynamic_arena_destroy(&worker.permanent)
+		host.arena_destroy(&worker.temporary)
+		host.arena_destroy(&worker.permanent)
 	}
 	priority_queue.destroy(&pool.worklist.heap)
 	for _, pending in pool.worklist.awaiting_parent do delete(pending)
@@ -151,7 +150,7 @@ lb_backend_worker_allocators :: proc(
 	permanent, temporary: mem.Allocator,
 ) {
 	lb_backend_worker = worker
-	return mem.dynamic_arena_allocator(&worker.permanent), arna.allocator(&worker.temporary)
+	return arna.allocator(&worker.permanent), arna.allocator(&worker.temporary)
 }
 
 lb_enqueue_procedure :: proc(m: ^lbModule, p: ^lbProcedure) {
@@ -195,7 +194,7 @@ lb_worklist_init :: proc(m: ^lbModule) {
 	work := &m.backend_pool.worklist
 	sync.mutex_lock(&work.mutex)
 	defer sync.mutex_unlock(&work.mutex)
-	heap := runtime.heap_allocator()
+	heap := host.api.allocator
 	tasks := make([dynamic]lbProcedureTask, 0, len(m.procedures_to_generate), heap)
 	if len(dev_first_procs) != 0 {
 		work.first_parents = make(map[^checker.DeclInfo]struct{}, heap)
@@ -310,22 +309,20 @@ lb_backend_run_worklist :: proc(data: rawptr) -> int {
 	for {
 		task, ok := lb_worklist_pop(work)
 		if !ok do return 0
-		begin: time.Tick
+		begin: host.Tick
 		largest := pool.profile && task.p == work.largest
-		if largest do linux.getcpu(&pool.timing.work_largest_cpu_begin, nil)
-		if pool.profile do begin = time.tick_now()
+		if pool.profile do begin = host.tick_now()
 		lb_generate_procedure(m, task.p)
-		arna.reset(&worker.temporary, false)
+		host.arena_reset(&worker.temporary, false)
 		if pool.profile {
-			end := time.tick_now()
-			worker.busy += time.tick_diff(begin, end)
+			end := host.tick_now()
+			worker.busy += host.tick_diff(begin, end)
 			if largest {
-				linux.getcpu(&pool.timing.work_largest_cpu_end, nil)
-				pool.timing.work_largest_finish = time.tick_diff(pool.work_begin, end)
+				pool.timing.work_largest_finish = host.tick_diff(pool.work_begin, end)
 			}
 			if pool.trace {
 				append(&worker.spans, lbBackendSpan{
-					time.tick_diff(pool.work_begin, begin), time.tick_diff(pool.work_begin, end),
+					host.tick_diff(pool.work_begin, begin), host.tick_diff(pool.work_begin, end),
 				})
 			}
 		}
@@ -357,7 +354,7 @@ lb_backend_take_body :: proc(pool: ^lbBackendPool) -> ^lbAbiBodyStorage {
 	}
 
 	if body == nil {
-		body = new(lbAbiBodyStorage, runtime.heap_allocator())
+		body = new(lbAbiBodyStorage, host.api.allocator)
 		lb_abi_init_body_storage(body)
 	}
 	return body

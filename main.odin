@@ -2,13 +2,20 @@ package odinc2
 
 import jobs "pool"
 import "backend"
+import "base:runtime"
 import "checker"
 import "core:flags"
 import "core:fmt"
-import "core:mem"
+import "core:mem/virtual"
 import "core:os"
 import "core:strings"
+import "core:sync"
+import "core:sys/linux"
+import "core:sys/posix"
+import "core:thread"
 import "core:time"
+import "host"
+import "vendored/odin-son/utils/arna"
 
 Command_Flags :: struct {
 	pkg:                       string `args:"pos=0,required"`,
@@ -50,6 +57,7 @@ main :: proc() {
 }
 
 run :: proc(args: []string) -> int {
+	host.api = &the_api
 	if len(args) == 0 || (args[0] != "check" && args[0] != "build") {
 		fmt.eprintln("Usage: odinc2 check <package-or-file> [flags]")
 		fmt.eprintln(
@@ -59,18 +67,24 @@ run :: proc(args: []string) -> int {
 	}
 	build := args[0] == "build"
 
-	permanent, temporary: mem.Dynamic_Arena
-	heap := checker.heap_allocator()
-	mem.dynamic_arena_init(&permanent, heap, heap)
-	mem.dynamic_arena_init(&temporary, heap, heap)
-	defer mem.dynamic_arena_destroy(&permanent)
-	defer mem.dynamic_arena_destroy(&temporary)
+	permanent, temporary: arna.Allocator
+	if host.arena_init(&permanent, jobs.PERMANENT_ARENA_RESERVE) != nil ||
+	   host.arena_init(&temporary, jobs.TEMPORARY_ARENA_RESERVE) != nil {
+		fmt.eprintln("odinc2: cannot reserve memory for the arenas")
+		return 1
+	}
+	defer host.arena_destroy(&permanent)
+	defer host.arena_destroy(&temporary)
+	// The checker (and bac) take scratch scopes on every thread; pool workers
+	// set up their own.
+	host.scratch_init(jobs.SCRATCH_RESERVE)
+	defer host.scratch_deinit()
 	// common_memory.cpp:573-611: an allocator resolves the calling thread's arena
 	// on every call, so a container made here and grown by a pool worker never
 	// allocates from this thread's arena (upstream asserts the arena's owner).
 	context.allocator = jobs.permanent_allocator()
 	context.temp_allocator = jobs.temporary_allocator()
-	jobs.bind_main_arenas(rawptr(&permanent), rawptr(&temporary))
+	jobs.bind_main_arenas(&permanent, &temporary)
 	defer jobs.bind_main_arenas(nil, nil)
 
 	checker.init_string_interner()
@@ -194,6 +208,8 @@ run :: proc(args: []string) -> int {
 	// and works whenever it waits; the others persist until the deferred destroy.
 	checker.init_global_thread_pool()
 	defer checker.thread_pool_destroy(&checker.global_thread_pool)
+	// The pool may have started fewer threads than asked for.
+	thread_count = bc.thread_count
 	checker.init_universal()
 
 	parser := checker.permanent_alloc_item(checker.Parser)
@@ -213,7 +229,7 @@ run :: proc(args: []string) -> int {
 		return 1
 	}
 	if build {
-		if checker.output_overwrites_an_input(parser) {
+		if output_overwrites_an_input(parser) {
 			return 1
 		}
 		out := checker.path_to_string(
@@ -627,4 +643,379 @@ run_frontend :: proc(frontend: ^Frontend) {
 	}
 	frontend.ok = !checker.any_errors()
 	if profile do fmt.eprintf("[frontend] check=%v\n", time.tick_since(start))
+}
+
+output_overwrites_an_input :: proc(p: ^checker.Parser) -> bool {
+	bc := &checker.build_context
+	if len(bc.build_paths) <= int(checker.BuildPath_Output) {
+		return false
+	}
+	out := &bc.build_paths[checker.BuildPath_Output]
+	if len(out.name) == 0 {
+		return false
+	}
+	heap := checker.heap_allocator()
+	output_file := checker.path_to_string(heap, out^)
+	defer delete(output_file, heap)
+	out_id, err := os.stat(output_file, heap)
+	if err != nil {
+		return false
+	}
+	defer os.file_info_delete(out_id, heap)
+	for pkg in p.packages {
+		for f in pkg.files {
+			id, stat_err := os.stat(f.fullpath, heap)
+			if stat_err == nil {
+				same := os.same_file(id, out_id)
+				os.file_info_delete(id, heap)
+				if same {
+					fmt.eprintf(
+						"Output path %s would overwrite the input %s.\n",
+						output_file,
+						f.fullpath,
+					)
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// The host.Api on Linux.
+
+the_api := host.Api {
+	allocator     = {runtime.heap_allocator_proc, nil},
+	reserve       = api_reserve,
+	commit        = api_commit,
+	decommit      = api_decommit,
+	release       = api_release,
+	write         = api_write,
+	exit          = api_exit,
+	getenv        = api_getenv,
+	cpu_count     = api_cpu_count,
+	time_now      = api_time_now,
+	tick_now      = api_tick_now,
+	thread_start  = api_thread_start,
+	thread_join   = api_thread_join,
+	cwd           = api_cwd,
+	realpath      = api_realpath,
+	stat          = api_stat,
+	file_open     = api_file_open,
+	file_size     = api_file_size,
+	file_read     = api_file_read,
+	file_close    = api_file_close,
+	file_identity = api_file_identity,
+	dir_read      = api_dir_read,
+	write_file    = api_write_file,
+}
+
+api_reserve :: proc(a: ^host.Api, size: uint) -> ([]u8, runtime.Allocator_Error) {
+	return virtual.reserve(size)
+}
+
+api_commit :: proc(a: ^host.Api, ptr: rawptr, size: uint) -> runtime.Allocator_Error {
+	return virtual.commit(ptr, size)
+}
+
+api_decommit :: proc(a: ^host.Api, ptr: rawptr, size: uint) {
+	virtual.decommit(ptr, size)
+}
+
+api_release :: proc(a: ^host.Api, ptr: rawptr, size: uint) {
+	virtual.release(ptr, size)
+}
+
+@(private = "file")
+write_mutex: sync.Mutex
+
+api_write :: proc(a: ^host.Api, stream: host.Stream, data: []u8) {
+	f := os.stderr if stream == .Stderr else os.stdout
+	sync.mutex_guard(&write_mutex)
+	os.write(f, data)
+}
+
+api_exit :: proc(a: ^host.Api, code: int) -> ! {
+	os.exit(code)
+}
+
+api_getenv :: proc(
+	a: ^host.Api,
+	name: string,
+	allocator: runtime.Allocator,
+) -> (
+	value: string,
+	ok: bool,
+) {
+	return os.lookup_env(name, allocator)
+}
+
+api_cpu_count :: proc(a: ^host.Api) -> int {
+	return int(posix.sysconf(posix.SC(posix._SC_NPROCESSORS_ONLN)))
+}
+
+api_time_now :: proc(a: ^host.Api) -> i64 {
+	return time.to_unix_nanoseconds(time.now())
+}
+
+api_tick_now :: proc(a: ^host.Api) -> i64 {
+	return i64(time.tick_diff({}, time.tick_now()))
+}
+
+api_thread_start :: proc(
+	a: ^host.Api,
+	entry: proc(data: rawptr),
+	data: rawptr,
+) -> (
+	host.Thread,
+	bool,
+) {
+	// The handle is freed by thread.destroy, so it comes from the heap.
+	context.allocator = runtime.heap_allocator()
+	t := thread.create(proc(t: ^thread.Thread) {
+		when ODIN_OS == .Linux {
+			// NOTE: Don't permit any signal delivery to threads on Linux.
+			mask: posix.sigset_t
+			posix.sigfillset(&mask)
+			status := posix.pthread_sigmask(.BLOCK, &mask, nil)
+			assert(status == nil, "failed to block signals")
+		}
+		entry := (proc(data: rawptr))(t.user_args[0])
+		entry(t.data)
+	})
+	if t == nil {
+		return 0, false
+	}
+	t.data = data
+	t.user_args[0] = rawptr(entry)
+	thread.start(t)
+	return host.Thread(uintptr(t)), true
+}
+
+api_thread_join :: proc(a: ^host.Api, t: host.Thread) {
+	context.allocator = runtime.heap_allocator()
+	thread.destroy((^thread.Thread)(uintptr(t)))
+}
+
+api_cwd :: proc(
+	a: ^host.Api,
+	allocator: runtime.Allocator,
+) -> (
+	path: string,
+	ok: bool,
+) {
+	cwd, err := os.get_working_directory(allocator)
+	return cwd, err == nil
+}
+
+api_realpath :: proc(
+	a: ^host.Api,
+	path: string,
+	allocator: runtime.Allocator,
+) -> (
+	path_out: string,
+	ok: bool,
+) {
+	c, c_ok := path_cstring(path)
+	if !c_ok do return "", false
+	defer delete(c, runtime.heap_allocator())
+	p := posix.realpath(c, nil)
+	if p == nil {
+		return "", false
+	}
+	defer posix.free(p)
+	return strings.clone(string(p), allocator), true
+}
+
+@(private = "file")
+errno_to_file_error :: proc(e: linux.Errno) -> host.File_Error {
+	#partial switch e {
+	case .NONE:
+		return .None
+	case .ENOENT, .ENOTDIR:
+		return .Not_Exists
+	case .EACCES, .EPERM:
+		return .Permission
+	case .EINVAL, .ENAMETOOLONG, .ELOOP:
+		return .Invalid
+	}
+	return .Unknown
+}
+
+@(private = "file")
+path_cstring :: proc(path: string) -> (cstring, bool) {
+	if strings.index_byte(path, 0) >= 0 {
+		return nil, false
+	}
+	return strings.clone_to_cstring(path, runtime.heap_allocator()), true
+}
+
+api_stat :: proc(a: ^host.Api, path: string) -> (host.Stat, host.File_Error) {
+	c, c_ok := path_cstring(path)
+	if !c_ok do return {}, .Invalid
+	defer delete(c, runtime.heap_allocator())
+	st: linux.Stat
+	if e := linux.stat(c, &st); e != .NONE {
+		return {}, errno_to_file_error(e)
+	}
+	return {size = i64(st.size), is_dir = linux.S_ISDIR(st.mode)}, .None
+}
+
+api_file_open :: proc(
+	a: ^host.Api,
+	path: string,
+) -> (
+	f: host.File,
+	is_dir: bool,
+	err: host.File_Error,
+) {
+	c, c_ok := path_cstring(path)
+	if !c_ok do return 0, false, .Invalid
+	defer delete(c, runtime.heap_allocator())
+	fd, e := linux.open(c, {.NONBLOCK, .CLOEXEC})
+	if e != .NONE {
+		return 0, false, errno_to_file_error(e)
+	}
+	st: linux.Stat
+	if linux.fstat(fd, &st) != .NONE ||
+	   !(linux.S_ISDIR(st.mode) || linux.S_ISREG(st.mode)) {
+		linux.close(fd)
+		return 0, false, .Invalid
+	}
+	return host.File(uintptr(fd)), linux.S_ISDIR(st.mode), .None
+}
+
+api_file_size :: proc(a: ^host.Api, f: host.File) -> i64 {
+	st: linux.Stat
+	if linux.fstat(linux.Fd(f), &st) != .NONE {
+		return -1
+	}
+	return i64(st.size)
+}
+
+api_file_read :: proc(a: ^host.Api, f: host.File, buf: []u8) -> (n: int, ok: bool) {
+	for n < len(buf) {
+		got, err := linux.read(linux.Fd(f), buf[n:])
+		if err == .EINTR {
+			continue
+		}
+		if err != .NONE {
+			return n, false
+		}
+		if got == 0 {
+			break
+		}
+		n += got
+	}
+	return n, true
+}
+
+api_file_close :: proc(a: ^host.Api, f: host.File) {
+	linux.close(linux.Fd(f))
+}
+
+api_file_identity :: proc(a: ^host.Api, f: host.File) -> (dev, ino: u64, ok: bool) {
+	st: linux.Stat
+	if linux.fstat(linux.Fd(f), &st) != .NONE {
+		return
+	}
+	return u64(st.dev), u64(st.ino), true
+}
+
+api_dir_read :: proc(
+	a: ^host.Api,
+	path: string,
+	allocator: runtime.Allocator,
+) -> (
+	[]host.Dir_Entry,
+	host.File_Error,
+) {
+	c, c_ok := path_cstring(path)
+	if !c_ok do return nil, .Invalid
+	defer delete(c, runtime.heap_allocator())
+	fd, e := linux.open(c, {.DIRECTORY, .CLOEXEC})
+	if e != .NONE {
+		return nil, .Not_Dir if e == .ENOTDIR else errno_to_file_error(e)
+	}
+	dir := posix.fdopendir(posix.FD(fd))
+	if dir == nil {
+		linux.close(fd)
+		return nil, .Unknown
+	}
+	defer posix.closedir(dir)
+	dfd := linux.Fd(posix.dirfd(dir))
+
+	entries := make([dynamic]host.Dir_Entry, 0, 64, allocator)
+	for {
+		entry := posix.readdir(dir)
+		if entry == nil {
+			break
+		}
+		entry_name := cstring(&entry.d_name[0])
+		name := string(entry_name)
+		if name == "." || name == ".." {
+			continue
+		}
+		st: linux.Stat
+		if linux.fstatat(dfd, entry_name, &st, {.SYMLINK_NOFOLLOW}) != .NONE {
+			continue
+		}
+		if linux.S_ISLNK(st.mode) {
+			#partial switch linux.fstatat(dfd, entry_name, &st, {}) {
+			case .NONE:
+			case .ENOENT, .ENOTDIR, .ELOOP:
+				continue // dangling
+			case:
+				st = {}
+			}
+		}
+		append(
+			&entries,
+			host.Dir_Entry {
+				name = strings.clone(name, allocator),
+				size = i64(st.size),
+				is_dir = linux.S_ISDIR(st.mode),
+			},
+		)
+	}
+	return entries[:], .None
+}
+
+api_write_file :: proc(a: ^host.Api, path: string, data: []u8) -> host.File_Error {
+	heap := runtime.heap_allocator()
+	dir := path[:strings.last_index_byte(path, '/') + 1]
+	if dir == "" do dir = "."
+	staging, dir_err := os.make_directory_temp(dir, ".odinc2-out-*", heap)
+	if dir_err != nil {
+		return os_error_to_file_error(dir_err)
+	}
+	defer delete(staging, heap)
+	defer os.remove(staging)
+	temp := strings.concatenate({staging, "/output"}, heap)
+	defer delete(temp, heap)
+	defer os.remove(temp)
+	if err := os.write_entire_file(temp, data); err != nil {
+		return os_error_to_file_error(err)
+	}
+	if err := os.rename(temp, path); err != nil {
+		return os_error_to_file_error(err)
+	}
+	return .None
+}
+
+@(private = "file")
+os_error_to_file_error :: proc(err: os.Error) -> host.File_Error {
+	if errno, ok := os.is_platform_error(err); ok {
+		return errno_to_file_error(linux.Errno(errno))
+	}
+	#partial switch e in err {
+	case os.General_Error:
+		#partial switch e {
+		case .Not_Exist:
+			return .Not_Exists
+		case .Invalid_Path, .Invalid_File:
+			return .Invalid
+		}
+	}
+	return .Unknown
 }

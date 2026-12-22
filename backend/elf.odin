@@ -1,7 +1,7 @@
 package backend
 
+import "../host"
 import "../vendored/odin-son/bac"
-import "../vendored/odin-son/utils/arna"
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
@@ -62,7 +62,7 @@ emit_elf :: proc(
 	assert(
 		len(procs) <= int(ELF_LIBCALL_BASE) && len(data) <= int(ELF_LIBCALL_BASE),
 	)
-	scratch, _ := arna.scrath(allocator)
+	scratch, _ := host.scratch_begin(allocator)
 	// A failed append would truncate the object or spin in the padding loops.
 	context.allocator = {checked_allocator_proc, &scratch}
 
