@@ -6,7 +6,6 @@ import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:strings"
-import jobs "../pool"
 import "core:sync"
 import "core:time"
 
@@ -2097,12 +2096,12 @@ lb_generate_code :: proc(gen: ^lbGenerator) -> bool {
 	pool := m.backend_pool
 	begin: time.Tick
 	if pool.profile do begin = time.tick_now()
-	jobs.serial(pool.threads, prelude, gen)
+	prelude(gen)
 	if pool.threads > 1 {
 		// Only the selected procedures are counted, not the startup code the prelude lowered.
 		if dev_only_procs && pool.show_stats do lb_clear_worker_stats(pool)
 		if pool.profile do pool.work_begin = time.tick_now()
-		jobs.run(pool.threads, lb_backend_run_worklist, m)
+		lb_backend_run_stage(pool, lb_backend_run_worklist, m)
 		if pool.profile do pool.timing.lowering = time.tick_since(pool.work_begin)
 		m.dev_only_lowered = pool.worklist.first_done
 		assert(pool.worklist.only_first || len(pool.worklist.awaiting_parent) == 0)
@@ -2111,25 +2110,21 @@ lb_generate_code :: proc(gen: ^lbGenerator) -> bool {
 	}
 	if m.dev_only_lowered != 0 {
 		fmt.eprintfln("odinc2: lowered %d matching procedures; no object written", m.dev_only_lowered)
-		if pool.show_stats do jobs.serial(pool.threads, lb_log_worker_stats, pool)
+		if pool.show_stats do lb_log_worker_stats(pool)
 		os.exit(0)
 	}
 	if .Inline in m.abi_opt_flags do lb_inline_and_optimize(m)
-	report := lbReport{gen = gen}
-	jobs.serial(pool.threads, report_unsupported, &report)
-	return report.ok && !checker.any_errors()
+	lb_add_foreign_library_paths(gen)
+	ok := lb_report_unsupported(m)
+	return ok && !checker.any_errors()
 
-	report_unsupported :: proc(_: int, data: rawptr) {
-		report := (^lbReport)(data)
-		lb_add_foreign_library_paths(report.gen)
-		report.ok = lb_report_unsupported(&report.gen.default_module)
-	}
-
-	prelude :: proc(_: int, data: rawptr) {
-		gen := (^lbGenerator)(data)
+	prelude :: proc(gen: ^lbGenerator) {
 		m := &gen.default_module
 		pool := m.backend_pool
-		if len(pool.workers) != 0 do lb_backend_worker = &pool.workers[0]
+		if len(pool.workers) != 0 {
+			lb_backend_worker = &pool.workers[checker.current_thread_index()]
+		}
+		defer lb_backend_worker = nil
 		begin: time.Tick
 		if pool.profile do begin = time.tick_now()
 		lb_register_module_globals(m)
@@ -2162,9 +2157,4 @@ lb_generate_code :: proc(gen: ^lbGenerator) -> bool {
 			if pool.profile do pool.timing.prelude = time.tick_since(begin)
 		}
 	}
-}
-
-lbReport :: struct {
-	gen: ^lbGenerator,
-	ok:  bool,
 }

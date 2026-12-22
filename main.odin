@@ -192,8 +192,8 @@ run :: proc(args: []string) -> int {
 		return 1
 	}
 	bc.thread_count = thread_count
-	jobs.init_worker_arenas(thread_count)
-	defer jobs.destroy_worker_arenas()
+	// main.cpp:4853-4854: one pool for the whole compile. This thread is thread 0
+	// and works whenever it waits; the others persist until the deferred destroy.
 	checker.init_global_thread_pool()
 	defer checker.thread_pool_destroy(&checker.global_thread_pool)
 	checker.init_universal()
@@ -210,7 +210,7 @@ run :: proc(args: []string) -> int {
 	defer checker.destroy_parser(parser)
 	defer checker.destroy_checker(c)
 	frontend := Frontend{c = c, init_filename = init_filename}
-	jobs.run(thread_count, run_frontend, &frontend)
+	run_frontend(&frontend)
 	if !frontend.ok {
 		return 1
 	}
@@ -598,21 +598,8 @@ Frontend :: struct {
 	ok:            bool,
 }
 
-run_frontend :: proc(index: int, data: rawptr) {
-	pool := &checker.global_thread_pool
-	parallel_parse := jobs.thread_pool_thread_count(pool) > 1
-	if parallel_parse {
-		context.allocator = jobs.permanent_allocator()
-		context.temp_allocator = jobs.temporary_allocator()
-	}
-	if index != 0 {
-		jobs.thread_pool_thread_proc(pool, index)
-		return
-	}
-	jobs.thread_pool_bind(pool, index)
-	defer jobs.thread_pool_unbind()
-
-	frontend := (^Frontend)(data)
+// main.cpp:4870-4917. Runs on the main thread, thread 0 of the global pool.
+run_frontend :: proc(frontend: ^Frontend) {
 	c := frontend.c
 	parser := c.parser
 	bc := &checker.build_context
@@ -628,8 +615,6 @@ run_frontend :: proc(index: int, data: rawptr) {
 			"parse_packages failed but no error was reported.",
 		)
 	}
-	// The workers stay in the pool until the checker is done, as in main.cpp.
-	defer if parallel_parse do jobs.thread_pool_stop(pool)
 	if profile do fmt.eprintf("[frontend] parse=%v\n", time.tick_since(start))
 	if checker.any_errors() {
 		checker.print_all_errors()

@@ -13,8 +13,6 @@ DEFAULT_THREAD_COUNT :: 1
 // working atomics, so it must never run two threads.
 PLAIN_ATOMICS :: #config(ODINC2_PLAIN_ATOMICS, false)
 
-Stage_Proc :: proc(index: int, data: rawptr)
-
 thread_count :: proc(requested: int) -> (count: int, ok: bool) {
 	count = requested if requested > 0 else DEFAULT_THREAD_COUNT
 	when PLAIN_ATOMICS {
@@ -26,83 +24,11 @@ thread_count :: proc(requested: int) -> (count: int, ok: bool) {
 	return count, true
 }
 
-/// Runs `stage(index, data)` for every index below `threads` on worker threads
-/// and returns once all of them have. The calling thread only coordinates.
-///
-/// A count of one is the deliberate exception: no thread is created and the
-/// stage runs on the calling thread. The self-built compiler relies on this,
-/// because it has no real atomics to wait on, and it keeps the single-thread
-/// order and output exactly as without the pool.
-run :: proc(threads: int, stage: Stage_Proc, data: rawptr) {
-	if threads <= 1 {
-		stage(0, data)
-		return
-	}
-	spawn(threads, stage, data)
-}
-
-/// Runs work that is serial by nature on one worker thread of a multi-threaded
-/// compile, or inline when the compile has a single thread.
-serial :: proc(threads: int, stage: Stage_Proc, data: rawptr) {
-	if threads <= 1 {
-		stage(0, data)
-		return
-	}
-	spawn(1, stage, data)
-}
-
-@(private)
-spawn :: proc(threads: int, stage: Stage_Proc, data: rawptr) {
-
-	Start :: struct {
-		stage:  Stage_Proc,
-		data:   rawptr,
-		index:  int,
-		parent: runtime.Context,
-	}
-	heap := runtime.heap_allocator()
-	starts := make([]Start, threads, heap)
-	defer delete(starts, heap)
-	handles := make([]^thread.Thread, threads, heap)
-	defer delete(handles, heap)
-
-	parent := context
-	// thread.create allocates each handle from the context, and a started job may
-	// already be allocating from the coordinator's (unsynchronised) allocator.
-	context.allocator = heap
-	for &start, index in starts {
-		start = {stage, data, index, parent}
-		handles[index] = thread.create(worker)
-		assert(handles[index] != nil)
-		handles[index].data = &start
-		thread.start(handles[index])
-	}
-	for handle in handles do thread.destroy(handle)
-
-	worker :: proc(handle: ^thread.Thread) {
-		start := (^Start)(handle.data)
-		// Jobs read the coordinator's allocators unless they install their own.
-		context = start.parent
-		if len(worker_arenas) != 0 {
-			arenas := &worker_arenas[start.index]
-			permanent_arena = &arenas.permanent
-			temporary_arena = &arenas.temporary
-		}
-		arna.init_scratch(1 << 30)
-		defer arna.deinit_scratch()
-		start.stage(start.index, start.data)
-	}
-}
-
 GB_CACHE_LINE_SIZE :: 64
 
-// common_memory.cpp:93-102,515-523
-Worker_Arenas :: struct {
-	permanent: mem.Dynamic_Arena,
-	temporary: mem.Dynamic_Arena,
-}
-
-@(private) worker_arenas: []Worker_Arenas
+// common_memory.cpp:93-102,515-523. Each pool worker allocates from its own
+// arenas (`Thread.permanent_arena`, `Thread.temporary_arena`); the main thread
+// (index 0) keeps the arenas `bind_main_arenas` binds.
 @(private, thread_local) permanent_arena: ^mem.Dynamic_Arena
 @(private, thread_local) temporary_arena: ^mem.Dynamic_Arena
 
@@ -111,23 +37,24 @@ bind_main_arenas :: proc(permanent, temporary: rawptr) {
 	temporary_arena = (^mem.Dynamic_Arena)(temporary)
 }
 
-init_worker_arenas :: proc(count: int) {
-	if count <= 1 do return
+// common_memory.cpp:93-102
+@(private)
+thread_init_arenas :: proc(t: ^Thread) {
 	heap := runtime.heap_allocator()
-	worker_arenas = make([]Worker_Arenas, count, heap)
-	for &arenas in worker_arenas {
-		mem.dynamic_arena_init(&arenas.permanent, heap, heap)
-		mem.dynamic_arena_init(&arenas.temporary, heap, heap)
-	}
+	t.permanent_arena = new(mem.Dynamic_Arena, heap)
+	t.temporary_arena = new(mem.Dynamic_Arena, heap)
+	mem.dynamic_arena_init(t.permanent_arena, heap, heap)
+	mem.dynamic_arena_init(t.temporary_arena, heap, heap)
 }
 
-destroy_worker_arenas :: proc() {
-	for &arenas in worker_arenas {
-		mem.dynamic_arena_destroy(&arenas.temporary)
-		mem.dynamic_arena_destroy(&arenas.permanent)
-	}
-	delete(worker_arenas, runtime.heap_allocator())
-	worker_arenas = nil
+@(private)
+thread_destroy_arenas :: proc(t: ^Thread) {
+	heap := runtime.heap_allocator()
+	mem.dynamic_arena_destroy(t.temporary_arena)
+	mem.dynamic_arena_destroy(t.permanent_arena)
+	free(t.temporary_arena, heap)
+	free(t.permanent_arena, heap)
+	t.temporary_arena, t.permanent_arena = nil, nil
 }
 
 // common_memory.cpp:573-611. Resolve the arena on each call: an allocator
@@ -196,9 +123,12 @@ TaskQueue :: struct #align(2 * GB_CACHE_LINE_SIZE) {
 	ring:   ^TaskRingBuffer,
 }
 Thread :: struct {
-	idx:           int,
-	queue:         TaskQueue,
-	pool:          ^ThreadPool,
+	idx:             int,
+	queue:           TaskQueue,
+	pool:            ^ThreadPool,
+	handle:          ^thread.Thread, // posix_handle; nil for the main thread
+	permanent_arena: ^mem.Dynamic_Arena,
+	temporary_arena: ^mem.Dynamic_Arena,
 	using _: struct #align(2 * GB_CACHE_LINE_SIZE) {
 		waiting_futex: ^i32,
 		waiting_value: i32,
@@ -228,7 +158,7 @@ ThreadPool :: struct {
 	using _: struct #align(2 * GB_CACHE_LINE_SIZE) {
 		tasks_left: i32,
 	},
-	workers_left:    i32,
+	thread_context:    runtime.Context,
 }
 // NOTE(bill): how many times an idle worker looks for a task before sleeping, so one adding small tasks
 // one after another keeps the workers busy rather than waking one for each
@@ -251,48 +181,48 @@ current_thread_index :: proc() -> int {
 	return current_thread.idx if current_thread != nil else 0
 }
 
-// thread_pool.cpp:62-90
+// thread_pool.cpp:62-90. The calling thread becomes thread 0 and runs tasks
+// whenever it waits; only threads 1 and up are OS threads. They live until
+// `thread_pool_destroy`, so every compile stage reuses them.
+//
+// A worker count of zero starts no thread: everything runs on the caller, in
+// order. The -plain-atomics compiler relies on this, as it has no real atomics.
 thread_pool_init :: proc(pool: ^ThreadPool, worker_count: int, worker_name: string) {
+	when PLAIN_ATOMICS do assert(worker_count == 0, "a -plain-atomics compiler cannot start threads")
 	pool.threads_allocator = permanent_allocator()
 	pool.threads = make([]Thread, worker_count + 1, pool.threads_allocator)
-	pool.workers_left = i32(worker_count)
+	pool.thread_context = context
 
 	// NOTE: this needs to be initialized before any thread starts
 	sync.atomic_store_explicit(&pool.running, true, .Seq_Cst)
 
-	// Setup the frontend driver and its workers. The compiler launches them
-	// through jobs.run, so the coordinator does not run checker tasks.
+	// setup the main thread
 	thread_init(pool, &pool.threads[0], 0)
+	current_thread = &pool.threads[0]
+
 	for i in 1 ..< len(pool.threads) {
-		thread_init(pool, &pool.threads[i], i)
+		thread_init_and_start(pool, &pool.threads[i], i)
 	}
 }
 
 thread_pool_destroy :: proc(pool: ^ThreadPool) {
 	sync.atomic_store_explicit(&pool.running, false, .Seq_Cst)
-	for &t in pool.threads do thread_queue_destroy(&t.queue)
-	delete(pool.threads, pool.threads_allocator)
-}
 
-thread_pool_bind :: proc(pool: ^ThreadPool, index: int) {
-	current_thread = &pool.threads[index]
-}
-
-thread_pool_unbind :: proc() {
+	for i in 1 ..< len(pool.threads) {
+		t := &pool.threads[i]
+		sync.atomic_add(&pool.tasks_available, 1)
+		sync.futex_broadcast((^sync.Futex)(&pool.tasks_available))
+		thread_join_and_destroy(t)
+	}
+	thread_queue_destroy(&pool.threads[0].queue)
 	current_thread = nil
+
+	delete(pool.threads, pool.threads_allocator)
+	pool.threads = nil
 }
 
 thread_pool_thread_count :: proc(pool: ^ThreadPool) -> int {
 	return len(pool.threads)
-}
-
-thread_pool_stop :: proc(pool: ^ThreadPool) {
-	sync.atomic_store_explicit(&pool.running, false, .Seq_Cst)
-	sync.atomic_add(&pool.tasks_available, 1)
-	sync.futex_broadcast((^sync.Futex)(&pool.tasks_available))
-	for remaining := sync.atomic_load(&pool.workers_left); remaining != 0; remaining = sync.atomic_load(&pool.workers_left) {
-		sync.futex_wait((^sync.Futex)(&pool.workers_left), u32(remaining))
-	}
 }
 
 // thread_pool.cpp:92-126
@@ -508,22 +438,14 @@ thread_pool_wait_group :: proc(group: ^TaskGroup) {
 	}
 }
 
-// threading.cpp:605-615; thread_pool.cpp:321-370
-thread_pool_thread_proc :: proc(pool: ^ThreadPool, index: int) {
-	when ODIN_OS == .Linux {
-		// NOTE: Don't permit any signal delivery to threads on Linux.
-		mask: posix.sigset_t
-		posix.sigfillset(&mask)
-		status := posix.pthread_sigmask(.BLOCK, &mask, nil)
-		assert(status == nil, "failed to block signals")
-	}
-	thread_pool_bind(pool, index)
-	defer thread_pool_unbind()
-	defer if sync.atomic_sub(&pool.workers_left, 1) == 1 {
-		sync.futex_signal((^sync.Futex)(&pool.workers_left))
-	}
-
+// thread_pool.cpp:321-370
+@(private)
+thread_pool_thread_proc :: proc(t: ^Thread) {
 	task: WorkerTask
+	current_thread = t
+	defer current_thread = nil
+	pool := current_thread.pool
+
 	worker_loop: for sync.atomic_load_explicit(&pool.running, .Seq_Cst) {
 		// If we've got tasks to process, work through them
 		finished_tasks := 0
@@ -548,12 +470,34 @@ thread_pool_thread_proc :: proc(pool: ^ThreadPool, index: int) {
 		sync.atomic_thread_fence(.Seq_Cst)
 		// NOTE: a task added before `sleeping` was raised woke nobody, so look again
 		has_tasks := false
-		for &t in pool.threads do has_tasks |= thread_pool_queue_has_tasks(&t)
+		for &other in pool.threads do has_tasks |= thread_pool_queue_has_tasks(&other)
 		if !has_tasks && sync.atomic_load(&pool.running) {
 			sync.futex_wait((^sync.Futex)(&pool.tasks_available), u32(epoch))
 		}
 		sync.atomic_sub_explicit(&pool.sleeping, 1, .Relaxed)
 	}
+}
+
+// threading.cpp:605-615. The thread's one-time setup: the pool's context, its
+// own arenas and bac scratch space, which last until the pool is destroyed.
+@(private)
+internal_thread_proc :: proc(handle: ^thread.Thread) {
+	when ODIN_OS == .Linux {
+		// NOTE: Don't permit any signal delivery to threads on Linux.
+		mask: posix.sigset_t
+		posix.sigfillset(&mask)
+		status := posix.pthread_sigmask(.BLOCK, &mask, nil)
+		assert(status == nil, "failed to block signals")
+	}
+
+	t := (^Thread)(handle.data)
+	context = t.pool.thread_context
+	permanent_arena = t.permanent_arena
+	temporary_arena = t.temporary_arena
+	defer permanent_arena, temporary_arena = nil, nil
+	arna.init_scratch(1 << 30)
+	defer arna.deinit_scratch()
+	thread_pool_thread_proc(t)
 }
 
 // threading.cpp:619-647
@@ -580,4 +524,27 @@ thread_init :: proc(pool: ^ThreadPool, t: ^Thread, idx: int) {
 	t.queue.ring = task_ring_init(1 << 14)
 	t.pool = pool
 	t.idx = idx
+}
+
+// threading.cpp:649-668
+@(private)
+thread_init_and_start :: proc(pool: ^ThreadPool, t: ^Thread, idx: int) {
+	thread_init(pool, t, idx)
+	thread_init_arenas(t)
+	// The handle is freed by thread.destroy, so it comes from the heap.
+	context.allocator = runtime.heap_allocator()
+	t.handle = thread.create(internal_thread_proc)
+	assert(t.handle != nil)
+	t.handle.data = t
+	thread.start(t.handle)
+}
+
+// threading.cpp:670-681
+@(private)
+thread_join_and_destroy :: proc(t: ^Thread) {
+	thread.destroy(t.handle)
+	t.handle = nil
+
+	thread_queue_destroy(&t.queue)
+	thread_destroy_arenas(t)
 }

@@ -1164,7 +1164,7 @@ thread_pool_init :: proc(
 	worker_count: int,
 	worker_name: string,
 ) {
-	// The driver counts the calling worker in its thread budget.
+	// -thread-count counts the main thread, which is thread 0 of the pool.
 	jobs.thread_pool_init(pool, worker_count - 1, worker_name)
 }
 

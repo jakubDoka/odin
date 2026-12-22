@@ -111,14 +111,12 @@ build_object :: proc(
 	elf_begin: time.Tick
 	if pool.profile do elf_begin = time.tick_now()
 	defer if pool.profile do pool.timing.elf = time.tick_since(elf_begin)
-	write := lbWriteObject{m = m, path = path}
-	jobs.serial(pool.threads, lb_write_object, &write)
-	if pool.show_stats do jobs.serial(pool.threads, lb_log_worker_stats, &pool)
-	return write.ok
+	ok := lb_write_object(m, path)
+	if pool.show_stats do lb_log_worker_stats(&pool)
+	return ok
 }
 
-lb_log_worker_stats :: proc(_: int, data: rawptr) {
-	pool := (^lbBackendPool)(data)
+lb_log_worker_stats :: proc(pool: ^lbBackendPool) {
 	total: bac.Stats
 	bac.aggregate_effeciency_stats(&total, &pool.serial_worker.stats)
 	for &worker in pool.workers do bac.aggregate_effeciency_stats(&total, &worker.stats)
@@ -206,15 +204,7 @@ lb_parse_opt_flags :: proc(list: string) -> (flags: bac.Opt_Flags, ok: bool) {
 	return flags, true
 }
 
-lbWriteObject :: struct {
-	m:    ^lbModule,
-	path: string,
-	ok:   bool,
-}
-
-lb_write_object :: proc(_: int, data: rawptr) {
-	write := (^lbWriteObject)(data)
-	m, path := write.m, write.path
+lb_write_object :: proc(m: ^lbModule, path: string) -> bool {
 	object := emit_elf(m.elf_procs[:], m.elf_data[:])
 	dir := path[:strings.last_index_byte(path, '/') + 1]
 	if dir == "" do dir = "."
@@ -225,18 +215,18 @@ lb_write_object :: proc(_: int, data: rawptr) {
 	)
 	if dir_err != nil {
 		fmt.eprintf("Could not stage %s: %v\n", path, dir_err)
-		return
+		return false
 	}
 	defer os.remove(staging)
 	temp := strings.concatenate({staging, "/output.o"})
 	defer os.remove(temp)
 	if err := os.write_entire_file(temp, object); err != nil {
 		fmt.eprintf("Could not write %s: %v\n", path, err)
-		return
+		return false
 	}
 	if err := os.rename(temp, path); err != nil {
 		fmt.eprintf("Could not replace %s: %v\n", path, err)
-		return
+		return false
 	}
-	write.ok = true
+	return true
 }

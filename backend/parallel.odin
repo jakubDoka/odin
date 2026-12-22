@@ -10,10 +10,12 @@ import "core:sync"
 import "core:sys/linux"
 import "core:time"
 
-/// With `threads` above one every stage is a job for `threads` worker threads and
-/// the thread that calls into the backend only starts stages and waits for them.
-/// With one thread nothing is spawned: `jobs.run` calls each stage inline and the
-/// procedure tails run where lowering closes each body, in the original order.
+/// The backend runs on the global thread pool. Serial work runs on the main
+/// thread (thread 0); with `threads` above one a parallel stage is one task per
+/// pool thread plus a wait, during which the main thread takes tasks too (see
+/// `lb_backend_run_stage`). With one thread there is no other thread: each stage
+/// runs on the main thread and the procedure tails run where lowering closes each
+/// body, in the original order.
 lbBackendPool :: struct {
 	threads:     int,
 	workers:     []lbBackendWorker,
@@ -104,6 +106,7 @@ lbEmitTask :: struct {
 }
 
 lb_backend_start :: proc(pool: ^lbBackendPool, count: int) {
+	assert(count == checker.thread_pool_thread_count(&checker.global_thread_pool))
 	pool.threads = count
 	if count == 1 do return
 	heap := runtime.heap_allocator()
@@ -286,16 +289,27 @@ lb_worklist_finish :: proc(work: ^lbProcedureWorklist, task: lbProcedureTask) {
 	if work.in_flight == 0 do sync.cond_broadcast(&work.ready)
 }
 
-lb_backend_run_worklist :: proc(index: int, data: rawptr) {
+// thread_pool.cpp:218-289 (`thread_pool_add_task` and `thread_pool_wait`).
+// `stage` drains a queue shared by its tasks, so one task per pool thread keeps
+// every thread busy; a thread that picks up a second task finds the queue
+// drained and returns at once. Per-thread state is indexed by
+// `current_thread_index()`, which only one thread at a time has.
+lb_backend_run_stage :: proc(pool: ^lbBackendPool, stage: checker.WorkerTaskProc, data: rawptr) {
+	for _ in 0 ..< pool.threads do checker.thread_pool_add_task(stage, data)
+	checker.thread_pool_wait()
+}
+
+lb_backend_run_worklist :: proc(data: rawptr) -> int {
 	m := (^lbModule)(data)
 	pool := m.backend_pool
 	work := &pool.worklist
-	worker := &pool.workers[index]
+	worker := &pool.workers[checker.current_thread_index()]
 	_, context.temp_allocator = lb_backend_worker_allocators(worker)
+	defer lb_backend_worker = nil
 	context.allocator = m.allocator
 	for {
 		task, ok := lb_worklist_pop(work)
-		if !ok do return
+		if !ok do return 0
 		begin: time.Tick
 		largest := pool.profile && task.p == work.largest
 		if largest do linux.getcpu(&pool.timing.work_largest_cpu_begin, nil)

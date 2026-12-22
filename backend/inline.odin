@@ -103,13 +103,13 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 		stats    = make([]Inline_Stats, pool.threads),
 		parallel = len(pool.workers) != 0,
 	}
-	jobs.serial(pool.threads, build_graph, &work)
+	build_graph(&work)
 	if pool.profile {
 		pool.timing.call_graph = time.tick_since(begin)
 		begin = time.tick_now()
 	}
 	work.stage_begin = begin
-	jobs.run(pool.threads, run_stage, &work)
+	lb_backend_run_stage(pool, run_stage, &work)
 	assert(work.queue.finished == work.count)
 	if pool.profile {
 		pool.timing.inline = time.tick_since(begin)
@@ -148,8 +148,7 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 		}
 	}
 
-	build_graph :: proc(_: int, data: rawptr) {
-		work := (^Inline_Work)(data)
+	build_graph :: proc(work: ^Inline_Work) {
 		m := work.m
 		count := len(m.elf_procs)
 		work.count = count
@@ -223,24 +222,27 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 		}
 	}
 
-	run_stage :: proc(index: int, data: rawptr) {
+	run_stage :: proc(data: rawptr) -> int {
 		work := (^Inline_Work)(data)
 		pool := work.m.backend_pool
+		index := jobs.current_thread_index()
 		if !work.parallel {
-			work.stats[index] = run_components(work, work.m.allocator, &pool.emission)
-			return
+			run_components(work, work.m.allocator, &pool.emission, &work.stats[index])
+			return 0
 		}
+
 		worker := &pool.workers[index]
 		context.allocator, context.temp_allocator = lb_backend_worker_allocators(worker)
-		work.stats[index] = run_components(work, context.allocator, &worker.emission)
+		defer lb_backend_worker = nil
+		run_components(work, context.allocator, &worker.emission, &work.stats[index])
+		return 0
 	}
 
 	run_components :: proc(
 		work: ^Inline_Work,
 		allocator: mem.Allocator,
 		emission: ^lbAbiEmitStorage,
-	) -> (
-		stats: Inline_Stats,
+		stats: ^Inline_Stats,
 	) {
 		graph := &work.graph
 		queue := &work.queue
@@ -363,7 +365,6 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 				sync.mutex_unlock(&queue.mutex)
 			}
 		}
-		return
 	}
 
 	strong_connect :: proc(graph: ^Call_Graph, id: u32) {
