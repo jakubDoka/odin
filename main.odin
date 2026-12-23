@@ -30,6 +30,8 @@ Command_Flags :: struct {
 	show_stats:                bool `usage:"Print bac's optimisation statistics to stderr after writing the object"`,
 	file:                      bool,
 	no_entry_point:            bool,
+	disable_assert:            bool,
+	no_bounds_check:           bool,
 	target:                    string,
 	microarch:                 string,
 	target_features:           string,
@@ -269,6 +271,8 @@ apply_flags :: proc(
 	bc.terse_errors = options.terse_errors
 	bc.hide_error_line = options.terse_errors
 	bc.json_errors = options.json_errors
+	bc.ODIN_DISABLE_ASSERT = options.disable_assert
+	bc.no_bounds_check = options.no_bounds_check
 
 	if !options.no_escape_analysis || !options.no_atomic_analysis {
 		fmt.eprintln("Escape and atomic analysis are unavailable in odinc2")
