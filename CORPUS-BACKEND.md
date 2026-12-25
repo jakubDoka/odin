@@ -73,7 +73,7 @@ the watchdog actually fired before treating those numeric statuses as timeouts
 The pinned oracle matched itself on all 358 execution rows after two
 independent object builds, links, and runs per row. The verification
 reported no build failures, link failures, timeouts, or output mismatches.
-The smoke cases from `bit_counts` through `small_array_simd` were added
+The smoke cases from `bit_counts` through `bit_field_access` were added
 later and matched the oracle against itself in the same way.
 
 | Case | Expected oracle result (stdout and stderr sizes in bytes) |
@@ -92,6 +92,7 @@ later and matched the oracle against itself in the same way.
 | `sret_locals` — `odinc2/corpus/sret_locals` | Exit 0; stdout 283 bytes |
 | `location_dedup` — `odinc2/corpus/location_dedup` | Exit 0; stdout 169 bytes |
 | `small_array_simd` — `odinc2/corpus/small_array_simd` | Exit 0; stdout 2,934 bytes |
+| `bit_field_access` — `odinc2/corpus/bit_field_access` | Exit 0; stdout 499 bytes |
 | `program/arithmetic` | Exit 45; both streams empty |
 | `program/big-gen` | Exit 247; both streams empty |
 | `program/boids` | Exit 127; stdout 260,090 bytes. Redirect stdio: a terminal on stdout selects the interactive infinite loop. |

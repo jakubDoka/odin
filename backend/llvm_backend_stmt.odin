@@ -420,26 +420,25 @@ lb_build_range_indexed :: proc(
 			}
 		*/
 
-		lb_addr_store(p, index, lb_const_int(p, checker.t_int, -1))
+		// Emitted as `i := 0; i < len; i += 1` like an interval loop. bac does not
+		// rebase the `i := -1` form, which keeps a biased index and compare live.
+		lb_addr_store(p, index, lb_const_int(p, checker.t_int, 0))
 
 		lb_emit_jump(p, loop)
 		lb_start_block(p, loop)
-
-		incr := lb_emit_arith(
-			p,
-			checker.Token_Add,
-			lb_addr_load(p, index),
-			lb_const_int(p, checker.t_int, 1),
-			checker.t_int,
-		)
-		lb_addr_store(p, index, incr)
 
 		if count.node == 0 {
 			assert(count_ptr.node != 0)
 			count = lb_emit_load_ptr(p, count_ptr)
 		}
-		cond := lb_emit_comp(p, checker.Token_Lt, incr, count)
+		cond := lb_emit_comp(p, checker.Token_Lt, lb_addr_load(p, index), count)
 		lb_emit_if(p, cond, body, done)
+
+		header := loop
+		loop = lb_create_block(p, "for.index.post")
+		lb_start_block(p, loop)
+		lb_emit_increment(p, lb_addr_get_ptr(p, index))
+		lb_emit_jump(p, header)
 	} else {
 		// NOTE(bill): REVERSED LOGIC
 		/*
@@ -3685,6 +3684,13 @@ lb_build_return_stmt :: proc(
 	if len(results) == 1 {
 		lb_build_return_stmt_internal(p, results[0], pos)
 	} else {
+		if ft := p.abi_function_type; ft != nil && ft.result.kind == .Coerce {
+			if parts, ok := lb_abi_pack_coerce(p, ft.result, pt.results, results[:]); ok {
+				lb_emit_defer_stmts(p, lbDeferExit_Return, nil, pos)
+				if p.current != nil && !p.current.terminated do lb_abi_return(p, {}, parts[:])
+				return
+			}
+		}
 		value := lb_build_struct_value(
 			p,
 			pt.results,

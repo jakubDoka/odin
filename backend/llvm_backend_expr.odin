@@ -1996,13 +1996,19 @@ lb_compare_records :: proc(
 		// 	return res;
 		// }
 
-		// TODO(bill): Test to see if this is actually faster!!!!
-		args := [3]lbValue {
-			lb_emit_conv(p, left_ptr, checker.t_rawptr),
-			lb_emit_conv(p, right_ptr, checker.t_rawptr),
-			lb_const_int(p, checker.t_int, checker.type_size_of(type)),
+		// LLVM inlines memory_equal and folds the constant size; bac does not,
+		// so small records compare their words here instead.
+		if size <= 32 {
+			res = lb_emit_small_memory_equal(p, left_ptr, right_ptr, size)
+		} else {
+			// TODO(bill): Test to see if this is actually faster!!!!
+			args := [3]lbValue {
+				lb_emit_conv(p, left_ptr, checker.t_rawptr),
+				lb_emit_conv(p, right_ptr, checker.t_rawptr),
+				lb_const_int(p, checker.t_int, checker.type_size_of(type)),
+			}
+			res = lb_emit_runtime_call(p, "memory_equal", args[:])
 		}
-		res = lb_emit_runtime_call(p, "memory_equal", args[:])
 	} else {
 		value := lb_emit_symbol_value(p, lb_equal_proc_for_type(p.module, type))
 		args := [2]lbValue {
@@ -2016,6 +2022,36 @@ lb_compare_records :: proc(
 		res = lb_emit_unary_arith(p, .Token_Not, res, res.type)
 	}
 	return res
+}
+
+// Byte equality of `size` bytes, like runtime.memory_equal. Words past the
+// first may overlap the previous one, which compares some bytes twice.
+lb_emit_small_memory_equal :: proc(
+	p: ^lbProcedure,
+	left_ptr, right_ptr: lbValue,
+	size: i64,
+) -> lbValue {
+	WORDS := [4]^Type{checker.t_u8, checker.t_u16, checker.t_u32, checker.t_u64}
+	width, idx := i64(1), 0
+	for width * 2 <= min(size, 8) do width, idx = width * 2, idx + 1
+	word := WORDS[idx]
+	word_ptr := checker.alloc_type_pointer(word)
+
+	left := lb_emit_conv(p, left_ptr, checker.t_u8_ptr)
+	right := lb_emit_conv(p, right_ptr, checker.t_u8_ptr)
+	diff: lbValue
+	for offset := i64(0); offset < size; offset += width {
+		at := lb_const_int(p, checker.t_int, min(offset, size - width))
+		l := lb_emit_load_ptr(p, lb_emit_conv(p, lb_emit_ptr_offset(p, left, at), word_ptr))
+		r := lb_emit_load_ptr(p, lb_emit_conv(p, lb_emit_ptr_offset(p, right, at), word_ptr))
+		if size == width {
+			return lb_emit_conv(p, lb_emit_comp(p, .Token_CmpEq, l, r), checker.t_bool)
+		}
+		x := lb_emit_arith(p, .Token_Xor, l, r, word)
+		diff = x if diff.node == 0 else lb_emit_arith(p, .Token_Or, diff, x, word)
+	}
+	zero := lb_const_int(p, word, 0)
+	return lb_emit_conv(p, lb_emit_comp(p, .Token_CmpEq, diff, zero), checker.t_bool)
 }
 
 // 3581–3602

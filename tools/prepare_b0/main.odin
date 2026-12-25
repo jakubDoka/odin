@@ -39,6 +39,7 @@ main :: proc() {
 		"sret_locals",
 		"location_dedup",
 		"small_array_simd",
+		"bit_field_access",
 	}
 	for name in smoke_cases {
 		input := join(root, "odinc2", "corpus", name)

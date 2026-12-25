@@ -26,8 +26,10 @@ lbAddr :: struct {
 }
 
 lbAddressInfo :: struct {
-	alignment: i64,
-	is_local:  bool,
+	alignment:   i64,
+	is_local:    bool,
+	// Storage the program never writes, such as a source location global.
+	is_constant: bool,
 }
 
 lbProcedure :: struct {
@@ -2187,8 +2189,9 @@ lb_emit_call_value :: proc(
 	inlining := checker.ProcInlining_none,
 	tailing := checker.ProcTailing_none,
 	sret_dst: ^lbValue = nil,
+	cold := false,
 ) -> lbValue {
-	return lb_abi_call(p, value, args, sret_dst, inlining)
+	return lb_abi_call(p, value, args, sret_dst, inlining, cold)
 }
 
 lb_emit_return :: proc(p: ^lbProcedure, value: lbValue = {}) {

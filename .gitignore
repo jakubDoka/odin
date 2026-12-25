@@ -1,3 +1,6 @@
 odinc2-aggro
 odinc2
 .scratch/
+*.o
+*.out
+*.json.gz

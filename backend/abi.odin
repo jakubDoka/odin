@@ -559,6 +559,7 @@ lb_abi_call :: proc(
 	args: []lbValue,
 	sret_dst: ^lbValue,
 	inlining := checker.ProcInlining_none,
+	cold := false,
 ) -> lbValue {
 	if p.current == nil || p.current.terminated do return {}
 	assert(callee.node != 0 && !callee.is_address)
@@ -688,6 +689,7 @@ lb_abi_call :: proc(
 	regs[0], regs[1] = b.ctrl, b.mem
 	extra := bac.Call {
 		ccid = ft.ccid,
+		cold = cold,
 	}
 	if symbol := bac.get_extra(&p.ir, callee.node, bac.Tup);
 	   bac.get_node(&p.ir, callee.node).itype == .Proc_Addr {
@@ -784,11 +786,30 @@ lb_abi_argument_pointer :: proc(
 		// NOTE(bill): Odin parameters are immutable so the original value can be passed if possible
 		// i.e. `T const &` in C++
 		// A load already owns a private copy, so only other address values are snapshotted.
+		// Constant data is never written, so its storage is passed as is.
+		if lb_is_static_storage(p, value) do return {node = value.node, type = ptr_type}
+		if addr, ok := lb_load_address(p, value);
+		   ok &&
+		   addr.kind == lbAddr_Default &&
+		   p.address_info[addr.node].is_constant &&
+		   checker.are_types_identical(addr.type, value.type) {
+			return {node = addr.node, type = ptr_type}
+		}
 		return {node = lb_snapshot_value(p, value).node, type = ptr_type}
 	}
 	addr := lb_abi_local(p, type)
 	lb_emit_store(p, addr, value)
 	return {node = addr.node, type = ptr_type}
+}
+
+lb_is_static_storage :: proc(p: ^lbProcedure, value: lbValue) -> bool {
+	if value.static_value == nil || value.static_value.is_undef do return false
+	storage := value.static_value.storage
+	if storage.type == nil || storage.kind != .Data || storage.thread_local do return false
+	node := bac.expand_node(&p.ir, value.node)
+	if node.itype != .Global_Addr do return false
+	global := bac.get_extra(&p.ir, node.inps[0], bac.Global)
+	return global != nil && global.idx == storage.id
 }
 
 // Upstream passes the loaded-from storage itself
@@ -846,9 +867,10 @@ lb_abi_local_of :: proc(p: ^lbProcedure, addr: bac.Node_ID) -> bac.Node_ID {
 	return bnode.inps[0]
 }
 
-lb_abi_return :: proc(p: ^lbProcedure, value: lbValue) {
+lb_abi_return :: proc(p: ^lbProcedure, value: lbValue, parts: []lbValue = nil) {
 	ret := p.abi_function_type.result
 	results: [dynamic; 2]lbValue
+	assert(parts == nil || ret.kind == .Coerce)
 	switch ret.kind {
 	case .Ignore:
 	case .Scalar:
@@ -860,6 +882,10 @@ lb_abi_return :: proc(p: ^lbProcedure, value: lbValue) {
 		if p.abi_function_type.is_foreign do v = lb_abi_extend(p, v)
 		append(&results, v)
 	case .Coerce:
+		if parts != nil {
+			append(&results, ..parts)
+			break
+		}
 		for part, i in ret.pieces {
 			append(
 				&results,
@@ -885,6 +911,46 @@ lb_abi_return :: proc(p: ^lbProcedure, value: lbValue) {
 	edge := lb_emit_jump(p, p.exit)
 	assert(len(results) == len(p.abi_results))
 	for result, i in results do lb_add_phi_incoming(p.abi_results[i], edge, result)
+}
+
+// The coerced words of a multi-value result built from its scalar values. Going
+// through the tuple's memory stores each value narrowly and reloads whole words,
+// which stalls store forwarding.
+lb_abi_pack_coerce :: proc(
+	p: ^lbProcedure,
+	ret: lbAbiValue,
+	tuple: ^Type,
+	values: []lbValue,
+) -> (
+	parts: [dynamic; 2]lbValue,
+	ok: bool,
+) {
+	assert(ret.kind == .Coerce && len(values) == len(tuple.Tuple.variables))
+	for value in values {
+		if value.is_address || value.node == 0 do return
+		if bac.get_node(&p.ir, value.node).dt not_in bac.INT_DTS do return
+	}
+	ir := &p.ir
+	for part, i in ret.pieces {
+		if part.dt not_in bac.INT_DTS do return
+		word: bac.Node_ID
+		for value, j in values {
+			dt := bac.get_node(ir, value.node).dt
+			offset := int(checker.type_offset_of(tuple, i64(j))) - part.offset
+			if offset < 0 || offset >= 8 do continue
+			if offset + bac.DT_SIZE[dt] > bac.DT_SIZE[part.dt] do return
+			bits := value.node
+			if dt != part.dt do bits = bac.add_un_op(ir, "abi.widen", .U_Conv, part.dt, bits)
+			if offset != 0 {
+				shift := bac.add_c_int(ir, "abi.shoff", part.dt, i64(offset * 8))
+				bits = bac.add_bin_op(ir, "abi.sh", .Shl, part.dt, bits, shift)
+			}
+			word = bits if word == 0 else bac.add_bin_op(ir, "abi.or", .Or, part.dt, word, bits)
+		}
+		if word == 0 do word = bac.add_c_int(ir, "abi.zero", part.dt, 0)
+		append(&parts, lbValue{node = lb_retain(p, word), type = p.abi_results[i].value.type})
+	}
+	return parts, true
 }
 
 lb_abi_create_return_phis :: proc(p: ^lbProcedure) {

@@ -6,6 +6,11 @@ import "core:fmt"
 import "core:strings"
 import "core:sync"
 
+// Honouring #force_inline by default keeps every procedure's stencil until the
+// inline stage, which raises peak memory. Build with -define:FORCED_INLINE=false
+// to go back to inlining only under -dev-inline, or pass -dev-opt at run time.
+LB_FORCED_INLINE_BY_DEFAULT :: #config(FORCED_INLINE, true)
+
 // Odin/src/llvm_backend_general.cpp:412-598
 lb_init_generator :: proc(gen: ^lbGenerator, c: ^checker.Checker) -> bool {
 	gen.info = &c.info
@@ -16,6 +21,7 @@ lb_init_generator :: proc(gen: ^lbGenerator, c: ^checker.Checker) -> bool {
 	m.module_name = checker.build_context.ODIN_BUILD_PROJECT_NAME
 	m.allocator = context.allocator
 	m.abi_opt_flags = {.Sccp, .Local_Peeps, .Mem_Opt, .Loop_Opt, .Widen}
+	if LB_FORCED_INLINE_BY_DEFAULT do m.abi_opt_flags |= {.Inline}
 	m.abi_regalloc_mode = .with_coloring
 	m.procedures_to_generate.allocator = m.allocator
 	m.global_procedures_to_create.allocator = m.allocator
@@ -740,6 +746,46 @@ lb_emit_bounds_check_handler_call :: proc(
 		p,
 		lb_emit_symbol_value(p, lb_find_symbol_from_entity(p.module, e)),
 		args[:],
+		cold = true,
+	)
+}
+
+// LLVM inlines the runtime check procedures and outlines their failure paths, so
+// upstream calls them unconditionally. bac does not, so the exact condition the
+// handler tests is branched on here, and the handler, which tests it again and
+// then diverges, is only called from the failing branch. The handler call is
+// emitted between this and lb_emit_bounds_check_guard_end.
+lb_emit_bounds_check_guard :: proc(
+	p: ^lbProcedure,
+	conds: ..lbValue,
+) -> (
+	ok: ^lbBlock,
+) {
+	fail := lb_create_block(p, "bounds.fail")
+	for cond in conds {
+		ok = lb_create_block(p, "bounds.ok")
+		lb_emit_if(p, cond, ok, fail)
+		lb_start_block(p, ok)
+	}
+	lb_start_block(p, fail)
+	return
+}
+
+lb_emit_bounds_check_guard_end :: proc(p: ^lbProcedure, ok: ^lbBlock) {
+	lb_emit_trap(p)
+	lb_start_block(p, ok)
+}
+
+lb_emit_unsigned_comp :: proc(
+	p: ^lbProcedure,
+	op_kind: checker.TokenKind,
+	left, right: lbValue,
+) -> lbValue {
+	return lb_emit_comp(
+		p,
+		op_kind,
+		lb_emit_conv(p, left, checker.t_uint),
+		lb_emit_conv(p, right, checker.t_uint),
 	)
 }
 
@@ -755,6 +801,12 @@ lb_emit_bounds_check :: proc(
 
 	index := lb_emit_conv(p, index, checker.t_int)
 	len := lb_emit_conv(p, len, checker.t_int)
+
+	ok := lb_emit_bounds_check_guard(
+		p,
+		lb_emit_unsigned_comp(p, checker.Token_Lt, index, len),
+	)
+	defer lb_emit_bounds_check_guard_end(p, ok)
 
 	args := make([dynamic]lbValue, 5, checker.temporary_allocator())
 	defer delete(args)
@@ -787,6 +839,13 @@ lb_emit_matrix_bounds_check :: proc(
 	column_index := lb_emit_conv(p, column_index, checker.t_int)
 	row_count := lb_emit_conv(p, row_count, checker.t_int)
 	column_count := lb_emit_conv(p, column_count, checker.t_int)
+
+	ok := lb_emit_bounds_check_guard(
+		p,
+		lb_emit_unsigned_comp(p, checker.Token_Lt, row_index, row_count),
+		lb_emit_unsigned_comp(p, checker.Token_Lt, column_index, column_count),
+	)
+	defer lb_emit_bounds_check_guard_end(p, ok)
 
 	args := make([dynamic]lbValue, 7, checker.temporary_allocator())
 	defer delete(args)
@@ -829,6 +888,12 @@ lb_emit_multi_pointer_slice_bounds_check :: proc(
 	low := lb_emit_conv(p, low, checker.t_int)
 	high := lb_emit_conv(p, high, checker.t_int)
 
+	ok := lb_emit_bounds_check_guard(
+		p,
+		lb_emit_comp(p, checker.Token_LtEq, low, high),
+	)
+	defer lb_emit_bounds_check_guard_end(p, ok)
+
 	args := make([dynamic]lbValue, 5, checker.permanent_allocator())
 	lb_set_file_line_col(p, args, token.pos)
 	args[3] = low
@@ -867,6 +932,32 @@ lb_emit_slice_bounds_check :: proc(
 	// }
 
 	high := lb_emit_conv(p, high, checker.t_int)
+
+	zero := lb_const_int(p, checker.t_int, 0)
+	in_len := lb_emit_comp(
+		p,
+		checker.Token_LtEq,
+		high,
+		lb_emit_conv(p, len, checker.t_int),
+	)
+	ok: ^lbBlock
+	if !lower_value_used {
+		ok = lb_emit_bounds_check_guard(
+			p,
+			lb_emit_comp(p, checker.Token_GtEq, high, zero),
+			in_len,
+		)
+	} else {
+		// `lo <= len` follows from the other three.
+		low := lb_emit_conv(p, low, checker.t_int)
+		ok = lb_emit_bounds_check_guard(
+			p,
+			lb_emit_comp(p, checker.Token_GtEq, low, zero),
+			lb_emit_comp(p, checker.Token_LtEq, low, high),
+			in_len,
+		)
+	}
+	defer lb_emit_bounds_check_guard_end(p, ok)
 
 	if !lower_value_used {
 		args := make([dynamic]lbValue, 5, checker.permanent_allocator())

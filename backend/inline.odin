@@ -17,6 +17,7 @@ lbInlineProc :: struct {
 	params:     []bac.Param_Spec,
 	ccid:       u32,
 	candidate:  bool,
+	diverging:  bool,
 	inlining:   checker.ProcInlining,
 	call_hints: map[u32]checker.ProcInlining,
 }
@@ -24,8 +25,9 @@ lbInlineProc :: struct {
 lb_inline_proc_metadata :: proc(p: ^lbProcedure) -> (saved: lbInlineProc) {
 	saved.ccid = p.abi_function_type.ccid
 	saved.call_hints = p.abi_body.inline_hints
-	saved.candidate =
-		saved.ccid == amd64.AMD64_SYSTEMV_CC && !checker.base_type(p.type).Proc.c_vararg
+	pt := checker.base_type(p.type)
+	saved.candidate = saved.ccid == amd64.AMD64_SYSTEMV_CC && !pt.Proc.c_vararg
+	saved.diverging = pt.Proc.diverging
 	if e := p.entity; e != nil {
 		if sync.atomic_load(&e.flags) & checker.EntityFlag_Cold != 0 do saved.candidate = false
 		// Implicit backend calls do not resolve hints through the call expression.
@@ -265,7 +267,6 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 			component := graph.visits[id].component
 			if len(graph.calls[id]) != 0 {
 				caller := &work.m.inline_procs[id]
-				caller_weight := lb_inline_weight_category(caller.stencil.weight)
 				ir := lb_mount_writable_stencil(body, caller.stencil, lb_worker_stats(pool))
 				defer lb_abi_reset_body_storage(body)
 
@@ -282,14 +283,15 @@ lb_inline_and_optimize :: proc(m: ^lbModule) {
 					forced := hint == checker.ProcInlining_inline ||
 					          callee.inlining == checker.ProcInlining_inline
 					if !forced {
+						if !dev_inline do continue
+						// Only a failure path calls it, and bac lacks shrink-wrapping, so
+						// its frame and saves would land on the caller's fast path.
+						if callee.diverging do continue
 						if callee.stencil.weight > 1000 do continue
 						// The call sites before any inlining: how many are left at a given
 						// moment depends on which callers other threads got to first.
 						count := len(graph.callers[ref.id])
-						callee_weight := lb_inline_weight_category(callee.stencil.weight * count)
-						if !lb_inline_weight_can_merge(caller_weight, callee_weight) && count > 1 {
-							continue
-						}
+						if callee.stencil.weight > LB_INLINE_SMALL_WEIGHT && count > 1 do continue
 					}
 
 					node := bac.get_node(&ir, ref.node)
@@ -415,30 +417,7 @@ emit_inline_proc :: proc(
 	m.elf_procs[id].out = lb_abi_emit_body(&p, m.abi_regalloc_mode, emission)
 }
 
-lbInlineWeightCategory :: enum {
-	Light,
-	Light_Medium,
-	Medium,
-	Medium_Heavy,
-	Heavy,
-}
-
-lb_inline_weight_category :: proc(weight: int) -> lbInlineWeightCategory {
-	switch weight {
-	case 0 ..< 10:
-		return .Light
-	case 10 ..< 30:
-		return .Light_Medium
-	case 30 ..< 50:
-		return .Medium
-	case 50 ..< 100:
-		return .Medium_Heavy
-	case:
-		return .Heavy
-	}
-}
-
-lb_inline_weight_can_merge :: proc(caller, callee: lbInlineWeightCategory) -> bool {
-	if caller < .Medium && callee > .Medium do return false
-	return callee < .Medium || (caller == callee && caller == .Medium)
-}
+// The weight bac gives a callee leaves out its failure paths. One this small
+// costs about as much as the call, argument setup and spills it replaces, so it
+// is inlined at any number of call sites.
+LB_INLINE_SMALL_WEIGHT :: 40

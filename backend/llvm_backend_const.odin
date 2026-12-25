@@ -464,7 +464,7 @@ lb_emit_source_code_location_as_global_TokenPos :: proc(
 	pos: checker.TokenPos,
 ) -> lbValue {
 	ptr := lb_emit_source_code_location_as_global_ptr(p, procedure, pos)
-	return lb_emit_load_ptr(p, ptr)
+	return lb_emit_load_constant_ptr(p, ptr)
 }
 
 // Lines 551–553.
@@ -473,6 +473,14 @@ lb_emit_source_code_location_as_global_Ast :: proc(
 	node: ^checker.Ast,
 ) -> lbValue {
 	ptr := lb_emit_source_code_location_as_global_ptr(p, node)
+	return lb_emit_load_constant_ptr(p, ptr)
+}
+
+// By-pointer arguments can pass the storage itself instead of the loaded copy.
+lb_emit_load_constant_ptr :: proc(p: ^lbProcedure, ptr: lbValue) -> lbValue {
+	info := p.address_info[ptr.node]
+	info.is_constant = true
+	{context.allocator = p.allocator; p.address_info[ptr.node] = info}
 	return lb_emit_load_ptr(p, ptr)
 }
 

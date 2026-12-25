@@ -1,6 +1,5 @@
 package odinc2
 
-import jobs "pool"
 import "backend"
 import "base:runtime"
 import "checker"
@@ -15,6 +14,7 @@ import "core:sys/posix"
 import "core:thread"
 import "core:time"
 import "host"
+import jobs "pool"
 import "vendored/odin-son/utils/arna"
 
 Command_Flags :: struct {
@@ -24,7 +24,7 @@ Command_Flags :: struct {
 	odin_swiftself:            bool `usage:"Pass the Odin context in R13 instead of using the pinned Odin ABI"`,
 	dev_first_proc:            [dynamic]string `usage:"Lower procedures whose name contains this before all others (repeatable)"`,
 	dev_only_procs:            bool `usage:"With -dev-first-proc, stop after lowering the matching procedures, before inlining; writes no object"`,
-	dev_inline:                bool `usage:"Inline direct calls after lowering all procedures"`,
+	dev_inline:                bool `usage:"Also inline the direct calls the size heuristic picks; #force_inline is honoured without it"`,
 	dev_opt:                   string `usage:"Replace the bac pass set: comma-separated Opt_Flag names (Sccp,Local_Peeps,Mem_Opt,Loop_Opt,Widen,Inline) or none"`,
 	unsupported:               string,
 	show_stats:                bool `usage:"Print bac's optimisation statistics to stderr after writing the object"`,
@@ -225,7 +225,10 @@ run :: proc(args: []string) -> int {
 	}
 	defer checker.destroy_parser(parser)
 	defer checker.destroy_checker(c)
-	frontend := Frontend{c = c, init_filename = init_filename}
+	frontend := Frontend {
+		c             = c,
+		init_filename = init_filename,
+	}
 	run_frontend(&frontend)
 	if !frontend.ok {
 		return 1
@@ -617,12 +620,14 @@ run_frontend :: proc(frontend: ^Frontend) {
 	parser := c.parser
 	bc := &checker.build_context
 	// main.cpp:4876
-	parser.package_parsed_proc = checker.check_collect_package_entities_worker_proc
+	parser.package_parsed_proc =
+		checker.check_collect_package_entities_worker_proc
 
 	_, profile := os.lookup_env("ODINC2_FRONTEND_STATS", context.allocator)
 	start: time.Tick
 	if profile do start = time.tick_now()
-	if checker.parse_packages(parser, frontend.init_filename) != checker.ParseFile_None {
+	if checker.parse_packages(parser, frontend.init_filename) !=
+	   checker.ParseFile_None {
 		assert(
 			checker.any_errors(),
 			"parse_packages failed but no error was reported.",
@@ -714,11 +719,21 @@ the_api := host.Api {
 	write_file    = api_write_file,
 }
 
-api_reserve :: proc(a: ^host.Api, size: uint) -> ([]u8, runtime.Allocator_Error) {
+api_reserve :: proc(
+	a: ^host.Api,
+	size: uint,
+) -> (
+	[]u8,
+	runtime.Allocator_Error,
+) {
 	return virtual.reserve(size)
 }
 
-api_commit :: proc(a: ^host.Api, ptr: rawptr, size: uint) -> runtime.Allocator_Error {
+api_commit :: proc(
+	a: ^host.Api,
+	ptr: rawptr,
+	size: uint,
+) -> runtime.Allocator_Error {
 	return virtual.commit(ptr, size)
 }
 
@@ -776,7 +791,8 @@ api_thread_start :: proc(
 ) {
 	// The handle is freed by thread.destroy, so it comes from the heap.
 	context.allocator = runtime.heap_allocator()
-	t := thread.create(proc(t: ^thread.Thread) {
+	t := thread.create(
+	proc(t: ^thread.Thread) {
 		when ODIN_OS == .Linux {
 			// NOTE: Don't permit any signal delivery to threads on Linux.
 			mask: posix.sigset_t
@@ -786,7 +802,8 @@ api_thread_start :: proc(
 		}
 		entry := (proc(data: rawptr))(t.user_args[0])
 		entry(t.data)
-	})
+	},
+	)
 	if t == nil {
 		return 0, false
 	}
@@ -897,7 +914,14 @@ api_file_size :: proc(a: ^host.Api, f: host.File) -> i64 {
 	return i64(st.size)
 }
 
-api_file_read :: proc(a: ^host.Api, f: host.File, buf: []u8) -> (n: int, ok: bool) {
+api_file_read :: proc(
+	a: ^host.Api,
+	f: host.File,
+	buf: []u8,
+) -> (
+	n: int,
+	ok: bool,
+) {
 	for n < len(buf) {
 		got, err := linux.read(linux.Fd(f), buf[n:])
 		if err == .EINTR {
@@ -918,7 +942,13 @@ api_file_close :: proc(a: ^host.Api, f: host.File) {
 	linux.close(linux.Fd(f))
 }
 
-api_file_identity :: proc(a: ^host.Api, f: host.File) -> (dev, ino: u64, ok: bool) {
+api_file_identity :: proc(
+	a: ^host.Api,
+	f: host.File,
+) -> (
+	dev, ino: u64,
+	ok: bool,
+) {
 	st: linux.Stat
 	if linux.fstat(linux.Fd(f), &st) != .NONE {
 		return
@@ -985,7 +1015,11 @@ api_dir_read :: proc(
 	return entries[:], .None
 }
 
-api_write_file :: proc(a: ^host.Api, path: string, data: []u8) -> host.File_Error {
+api_write_file :: proc(
+	a: ^host.Api,
+	path: string,
+	data: []u8,
+) -> host.File_Error {
 	heap := runtime.heap_allocator()
 	dir := path[:strings.last_index_byte(path, '/') + 1]
 	if dir == "" do dir = "."

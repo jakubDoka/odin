@@ -355,6 +355,13 @@ lb_begin_procedure_body :: proc(p: ^lbProcedure) {
 		if e.kind != .Entity_Variable do continue
 		param := lb_abi_param(p, &gen, e.token.string, arg, &stack_offset)
 		append(&p.raw_input_parameters, param)
+		if arg.kind == .Pointer && !ft.is_foreign {
+			// Parameters are immutable and the caller's copy outlives the call.
+			// A foreign caller may pass storage that is written during the call.
+			info := p.address_info[param.node]
+			info.is_constant = true
+			{context.allocator = p.allocator; p.address_info[param.node] = info}
+		}
 		if e.token.string == "" || checker.is_blank_ident(e.token) do continue
 
 		ptr_type := checker.alloc_type_pointer(e.type)
@@ -2055,6 +2062,10 @@ lb_build_call_expr_internal :: proc(
 
 	inlining := ce.inlining
 	tailing := ce.tailing
+	cold :=
+		proc_entity != nil &&
+		proc_entity.kind == checker.Entity_Procedure &&
+		sync.atomic_load(&proc_entity.flags) & checker.EntityFlag_Cold != 0
 
 	if tailing == checker.ProcTailing_none &&
 	   proc_entity != nil &&
@@ -2097,6 +2108,7 @@ lb_build_call_expr_internal :: proc(
 			inlining,
 			tailing,
 			sret_dst,
+			cold,
 		)
 		if proc_entity != nil &&
 		   proc_entity.kind == checker.Entity_Procedure &&
