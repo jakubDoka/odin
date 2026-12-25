@@ -902,122 +902,119 @@ lb_emit_slice_bounds_check :: proc(
 	}
 }
 
-// Odin/src/llvm_backend_general.cpp:1641-1726
-lb_copy_bits :: proc(
-	p: ^lbProcedure,
-	dst, src: lbValue,
-	buf_bytes, dst_bit, src_bit, size_bits: u64,
+// Replaces upstream lb_copy_bits (llvm_backend_general.cpp:1641-1726): bac has
+// no SROA/InstCombine to fuse byte-wise accesses, so the field is moved
+// through the fewest integer words that cover it. Bit offsets count from the
+// lowest-addressed byte regardless of the backing's endianness, so words are
+// accessed as native little-endian integers. Integer accesses on every bac
+// target tolerate misalignment, which #packed structs can cause.
+lbBitFieldWord :: struct {
+	byte, size: u64,
+}
+
+lb_bitfield_words :: proc(
+	buf_bytes, bit_offset, bit_size: u64,
+) -> (
+	words: [9]lbBitFieldWord,
+	count: int,
 ) {
-	if size_bits == 0 {
-		return
-	}
-	assert(size_bits <= 64) // this routine assembles the field in a single u64
+	assert(0 < bit_size && bit_size <= 64)
+	first := bit_offset >> 3
+	end := (bit_offset + bit_size + 7) >> 3
+	assert(end <= buf_bytes)
 
-	dst := lb_emit_conv(p, dst, checker.t_u8_ptr)
-	src := lb_emit_conv(p, src, checker.t_u8_ptr)
-
-	src_byte := src_bit >> 3
-	dst_byte := dst_bit >> 3
-	src_shift := src_bit & 7
-	dst_shift := dst_bit & 7
-
-	src_need_bytes := (src_shift + size_bits + 7) >> 3 // 1..9, exact span of the field
-	dst_need_bytes := (dst_shift + size_bits + 7) >> 3 // 1..9, exact span of the field
-
-	// These spans are exactly the bytes the field occupies, so they are in bounds
-	// whenever the field is. (buf_bytes must bound the buffer each pointer refers to.)
-	assert(src_byte + src_need_bytes <= buf_bytes)
-	assert(dst_byte + dst_need_bytes <= buf_bytes)
-
-	mask := ~u64(0)
-	if size_bits < 64 {
-		mask = (u64(1) << size_bits) - 1
+	for size := u64(1); size <= 8; size <<= 1 {
+		if size > buf_bytes || size < end - first do continue
+		// Prefer the word aligned within the backing, else any in-bounds one.
+		start := first &~ (size - 1)
+		if start + size < end do start = end - size
+		start = min(start, buf_bytes - size)
+		words[0] = {start, size}
+		return words, 1
 	}
 
-	// Gather: read exactly src_need_bytes bytes, pack the field into the low size_bits of `bits` ---
-	bits := lb_const_int(p, checker.t_u64, 0)
-	for i := u64(0); i < src_need_bytes; i += 1 {
-		byte := lb_emit_load_ptr(p, ptr_offset(p, src, src_byte + i))
-		byte = lb_emit_conv(p, byte, checker.t_u64)
-
-		// byte i sits at frame bit i*8; the field starts at frame bit src_shift
-		if i * 8 >= src_shift {
-			sh := i * 8 - src_shift // 0..63 (sh==64 only needs i==8, which requires src_shift>=1)
-			byte = lb_emit_binop(
-				p,
-				.Shl,
-				byte,
-				lb_const_int(p, checker.t_u64, i64(sh)),
-			)
-		} else {
-			sh := src_shift - i * 8 // 1..7
-			byte = lb_emit_binop(
-				p,
-				.U_Shr,
-				byte,
-				lb_const_int(p, checker.t_u64, i64(sh)),
-			)
-		}
-		bits = lb_emit_binop(p, .Or, bits, byte)
+	for byte := first; byte < end; {
+		size := u64(8)
+		for size > end - byte do size >>= 1
+		words[count] = {byte, size}
+		count += 1
+		byte += size
 	}
-	bits = lb_emit_binop(
+	return
+}
+
+lb_bitfield_word_ptr :: proc(p: ^lbProcedure, base: lbValue, word: lbBitFieldWord) -> lbValue {
+	ptr := lb_emit_conv(p, base, checker.t_u8_ptr)
+	ptr = lb_emit_ptr_offset(p, ptr, lb_const_int(p, checker.t_u64, i64(word.byte)))
+	return lb_emit_conv(
 		p,
-		.And,
-		bits,
-		lb_const_int(p, checker.t_u64, transmute(i64)mask),
+		ptr,
+		checker.alloc_type_pointer(lb_scalar_bits_type(i64(word.size))),
 	)
+}
 
-	// Scatter: write exactly dst_need_bytes bytes, each a masked read-modify-write ---
-	for i := u64(0); i < dst_need_bytes; i += 1 {
-		contrib: lbValue
-		byte_mask := u64(0) // which bits (0..7) of this byte belong to the field
-
-		if i * 8 >= dst_shift {
-			sh := i * 8 - dst_shift
-			contrib = lb_emit_binop(
-				p,
-				.U_Shr,
-				bits,
-				lb_const_int(p, checker.t_u64, i64(sh)),
-			)
-			byte_mask = (mask >> sh) & 0xff
+lb_bitfield_load_bits :: proc(
+	p: ^lbProcedure,
+	base: lbValue,
+	buf_bytes, bit_offset, bit_size: u64,
+) -> lbValue {
+	words, count := lb_bitfield_words(buf_bytes, bit_offset, bit_size)
+	bits: lbValue
+	for word in words[:count] {
+		part := lb_emit_load_ptr(p, lb_bitfield_word_ptr(p, base, word))
+		part = lb_emit_conv(p, part, checker.t_u64)
+		if word.byte * 8 >= bit_offset {
+			sh := word.byte * 8 - bit_offset
+			if sh != 0 do part = lb_emit_binop(p, .Shl, part, lb_const_int(p, checker.t_u64, i64(sh)))
 		} else {
-			sh := dst_shift - i * 8 // 1..7
-			contrib = lb_emit_binop(
-				p,
-				.Shl,
-				bits,
-				lb_const_int(p, checker.t_u64, i64(sh)),
-			)
-			byte_mask = (mask << sh) & 0xff
+			sh := bit_offset - word.byte * 8
+			part = lb_emit_binop(p, .U_Shr, part, lb_const_int(p, checker.t_u64, i64(sh)))
 		}
-		contrib = lb_emit_conv(p, contrib, checker.t_u8)
-		contrib = lb_emit_binop(
-			p,
-			.And,
-			contrib,
-			lb_const_int(p, checker.t_u8, i64(byte_mask)),
-		)
-
-		old := lb_emit_load_ptr(p, ptr_offset(p, dst, dst_byte + i))
-		old = lb_emit_binop(
-			p,
-			.And,
-			old,
-			lb_const_int(p, checker.t_u8, i64((~byte_mask) & 0xff)),
-		)
-
-		merged := lb_emit_binop(p, .Or, old, contrib)
-		ptr := ptr_offset(p, dst, dst_byte + i)
-		lb_emit_store(p, {node = ptr.node, type = checker.t_u8}, merged)
+		bits = part if bits.node == 0 else lb_emit_binop(p, .Or, bits, part)
 	}
 
-	ptr_offset :: proc(p: ^lbProcedure, ptr: lbValue, offset: u64) -> lbValue {
-		return lb_emit_ptr_offset(
-			p,
-			ptr,
-			lb_const_int(p, checker.t_u64, i64(offset)),
-		)
+	if bit_size < 64 {
+		mask := (u64(1) << bit_size) - 1
+		bits = lb_emit_binop(p, .And, bits, lb_const_int(p, checker.t_u64, transmute(i64)mask))
+	}
+	return bits
+}
+
+lb_bitfield_store_bits :: proc(
+	p: ^lbProcedure,
+	base: lbValue,
+	buf_bytes, bit_offset, bit_size: u64,
+	bits: lbValue,
+) {
+	assert(bits.type == checker.t_u64)
+	field_mask := ~u64(0)
+	if bit_size < 64 do field_mask = (u64(1) << bit_size) - 1
+
+	words, count := lb_bitfield_words(buf_bytes, bit_offset, bit_size)
+	for word in words[:count] {
+		word_type := lb_scalar_bits_type(i64(word.size))
+		word_ones := ~u64(0) >> (64 - word.size * 8)
+		part := bits
+		word_mask: u64
+		if word.byte * 8 >= bit_offset {
+			sh := word.byte * 8 - bit_offset
+			if sh != 0 do part = lb_emit_binop(p, .U_Shr, part, lb_const_int(p, checker.t_u64, i64(sh)))
+			word_mask = (field_mask >> sh) & word_ones
+		} else {
+			sh := bit_offset - word.byte * 8
+			part = lb_emit_binop(p, .Shl, part, lb_const_int(p, checker.t_u64, i64(sh)))
+			word_mask = (field_mask << sh) & word_ones
+		}
+		part = lb_emit_conv(p, part, word_type)
+
+		ptr := lb_bitfield_word_ptr(p, base, word)
+		if word_mask != word_ones {
+			part = lb_emit_binop(p, .And, part, lb_const_int(p, word_type, transmute(i64)word_mask))
+			old := lb_emit_load_ptr(p, ptr)
+			old = lb_emit_binop(p, .And, old, lb_const_int(p, word_type, transmute(i64)(~word_mask & word_ones)))
+			part = lb_emit_binop(p, .Or, old, part)
+		}
+		lb_emit_store(p, {node = ptr.node, type = word_type}, part)
 	}
 }
 
@@ -1038,38 +1035,24 @@ lb_addr_store :: proc(p: ^lbProcedure, addr: lbAddr, value: lbValue) {
 
 	switch addr.kind {
 	case lbAddr_BitField:
-		dst := base_ptr(addr)
-		src: lbValue
+		size := checker.type_size_of(value.type)
+		bits_type := lb_builtin_unsigned_type(size)
+		bits := lb_emit_transmute(p, value, bits_type)
 		if checker.is_type_endian_big(addr.bitfield.type) {
-			size := checker.type_size_of(value.type)
+			// Shift the stored bits before inserting the field; numeric conversion would swap them.
 			shift_amount := 8 * size - addr.bitfield.bit_size
-			unsigned_types := [9]^Type {
-				1 = checker.t_u8,
-				2 = checker.t_u16,
-				4 = checker.t_u32,
-				8 = checker.t_u64,
-			}
-			assert(size == 1 || size == 2 || size == 4 || size == 8)
-			bits_type := unsigned_types[size]
-			// Shift the stored bits before copying the field; numeric conversion would swap them.
-			bits := lb_emit_transmute(p, value, bits_type)
-			shifted_value := lb_emit_binop(
-				p,
-				.U_Shr,
-				bits,
-				lb_const_int(p, bits_type, shift_amount),
-			)
-			src = lb_address_from_load_or_generate_local(p, shifted_value)
-		} else {
-			src = lb_address_from_load_or_generate_local(p, value)
+			bits = lb_emit_binop(p, .U_Shr, bits, lb_const_int(p, bits_type, shift_amount))
 		}
+		bits = lb_emit_conv(p, bits, checker.t_u64)
 
-		buf_bytes := u64(checker.type_size_of(addr.type))
-		dst_bit := u64(addr.bitfield.bit_offset)
-		src_bit := u64(0)
-		size_bits := u64(addr.bitfield.bit_size)
-
-		lb_copy_bits(p, dst, src, buf_bytes, dst_bit, src_bit, size_bits)
+		lb_bitfield_store_bits(
+			p,
+			base_ptr(addr),
+			u64(checker.type_size_of(addr.type)),
+			u64(addr.bitfield.bit_offset),
+			u64(addr.bitfield.bit_size),
+			bits,
+		)
 
 	case lbAddr_Map:
 		lb_internal_dynamic_map_set(
@@ -1281,18 +1264,18 @@ lb_addr_load :: proc(p: ^lbProcedure, addr: lbAddr) -> lbValue {
 		}
 
 		dst_byte_size := checker.type_size_of(addr.bitfield.type)
-		dst := lb_add_local_generated(p, addr.bitfield.type, true)
-		src := base_ptr(addr)
-
 		assert(dst_byte_size >= (addr.bitfield.bit_size + 7) / 8)
-
-		buf_bytes := u64(checker.type_size_of(addr.type))
-		dst_bit := u64(0)
-		src_bit := u64(addr.bitfield.bit_offset)
 		size_bits := u64(addr.bitfield.bit_size)
 
-		lb_copy_bits(p, base_ptr(dst), src, buf_bytes, dst_bit, src_bit, size_bits)
-		r := lb_addr_load(p, dst)
+		bits := lb_bitfield_load_bits(
+			p,
+			base_ptr(addr),
+			u64(checker.type_size_of(addr.type)),
+			u64(addr.bitfield.bit_offset),
+			size_bits,
+		)
+		bits = lb_emit_conv(p, bits, lb_builtin_unsigned_type(dst_byte_size))
+		r := lb_emit_transmute(p, bits, addr.bitfield.type)
 		if checker.is_type_endian_big(addr.bitfield.type) {
 			r = lb_emit_storage_shl(p, r, 8 * dst_byte_size - addr.bitfield.bit_size)
 		}
