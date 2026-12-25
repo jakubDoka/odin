@@ -843,6 +843,24 @@ lb_build_builtin_unaligned :: proc(
 		return {}
 	}
 	if in_place do return lb_emit_load(p, {node = ptr.node, type = elem})
+	// bac moves a 16 byte vector with movups, which takes any alignment, and a
+	// single vector access forwards where a word copy stalls the vector reload.
+	if lb_is_simd_v128(elem) {
+		if id == .BuiltinProc_unaligned_store {
+			src := lb_build_expr(p, args[1])
+			if lb_builtin_path_ended(p) do return {}
+			src = lb_emit_conv(p, src, elem)
+			lb_copy_simd_v128(
+				p,
+				ptr.node,
+				lb_address_from_load_or_generate_local(p, src).node,
+			)
+			return {}
+		}
+		dst := lb_add_local_generated(p, elem, false)
+		lb_copy_simd_v128(p, lb_addr_get_ptr(p, dst).node, ptr.node)
+		return lb_addr_load(p, dst)
+	}
 	len := lb_const_int(p, checker.t_int, checker.type_size_of(elem))
 	if id == .BuiltinProc_unaligned_store {
 		src := lb_build_expr(p, args[1])

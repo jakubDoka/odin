@@ -757,17 +757,24 @@ lb_build_builtin_simd_proc :: proc(
 		}
 	}
 
-	// Byte lanes of a 128-bit vector have single SSE2 instructions.
-	if builtin_id == .BuiltinProc_simd_lanes_eq || is_mask_extract {
-		if lane, ok := lb_simd_integer_lane(checker.type_of_expr(args[0])); ok && lane == .I8 {
+	// Integer lanes of a 128-bit vector compare and extract their masks with
+	// vector instructions.
+	is_lanes_eq :=
+		builtin_id == .BuiltinProc_simd_lanes_eq ||
+		builtin_id == .BuiltinProc_simd_lanes_ne
+	if is_lanes_eq || is_mask_extract {
+		if lane, ok := lb_simd_integer_lane(checker.type_of_expr(args[0])); ok {
 			first := lb_build_expr(p, args[0])
 			if lb_builtin_path_ended(p) do return {}
-			if is_mask_extract do return lb_emit_simd_extract_bits(p, first, is_msbs, tv.type)
+			if is_mask_extract {
+				return lb_emit_simd_extract_bits(p, first, is_msbs, lane, tv.type)
+			}
 
 			first = lb_snapshot_value(p, first)
 			second := lb_build_expr(p, args[1])
 			if lb_builtin_path_ended(p) do return {}
-			return lb_emit_simd_lanes_eq(p, first, second, tv.type)
+			not_equal := builtin_id == .BuiltinProc_simd_lanes_ne
+			return lb_emit_simd_lanes_eq(p, first, second, lane, not_equal, tv.type)
 		}
 	}
 
@@ -825,6 +832,11 @@ lb_build_builtin_simd_proc :: proc(
 	}
 
 	if len(args) == 1 {
+		_, integer_lanes := lb_simd_integer_lane(checker.type_of_expr(args[0]))
+		if integer_lanes && (op == .Token_And || op == .Token_Or) {
+			return lb_emit_simd_reduce_bits(p, op, ptrs[0], tv.type)
+		}
+
 		result := load_lane(p, ptrs[0], elems[0], 0)
 		for i in 1 ..< count {
 			lane := load_lane(p, ptrs[0], elems[0], i)

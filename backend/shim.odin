@@ -774,12 +774,11 @@ lb_load_simd_v128 :: proc(
 ) -> bac.Node_ID {
 	assert(value.is_address && checker.type_size_of(value.type) == 16)
 	addr := value.node
-	// A folded SSE2 memory operand needs alignment, and distinct storage
-	// prevents bac's scalar simplifications from collapsing equal vector inputs.
-	if distinct_storage || lb_pointer_alignment(p, addr) < 16 {
+	// bac loads vectors with movups and never folds them into an SSE memory
+	// operand, so any alignment is fine. Distinct storage prevents bac's scalar
+	// simplifications from collapsing equal vector inputs.
+	if distinct_storage {
 		slot := lb_add_local_generated_temp(p, value.type, 16)
-		// Copied in words, so bac cannot forward the unaligned vector load
-		// itself into a folded memory operand.
 		lb_copy_memory(
 			p,
 			{node = slot.node, type = checker.t_rawptr},
@@ -897,24 +896,57 @@ lb_emit_simd_splat :: proc(
 	return lb_store_simd_v128(p, lb_retain(p, splat), type), true
 }
 
-// bac's pcmpeq is byte-wide, so only byte lanes map to a single compare.
+// A lane compare yields all ones or all zeros per lane, so inequality flips
+// every bit of the equality mask against a vector compared with itself.
 lb_emit_simd_lanes_eq :: proc(
 	p: ^lbProcedure,
 	lhs, rhs: lbValue,
+	lane: bac.Lane_Type,
+	not_equal: bool,
 	type: ^Type,
 ) -> lbValue {
 	left := lb_load_simd_v128(p, lhs)
 	right := lb_load_simd_v128(p, rhs)
-	equal := bac.add_bin_op(
-		&p.ir,
-		"simd.eq",
-		.Eq,
-		.V128,
-		left,
-		right,
-		lane = .I8,
-	)
-	return lb_store_simd_v128(p, lb_retain(p, equal), type)
+	vector :: proc(
+		p: ^lbProcedure,
+		op: bac.Bin_Op,
+		a, b: bac.Node_ID,
+		lane: bac.Lane_Type,
+	) -> bac.Node_ID {
+		return lb_retain(
+			p,
+			bac.add_bin_op(&p.ir, "simd.eq", op, .V128, a, b, lane = lane),
+		)
+	}
+	mask := vector(p, .Eq, left, right, lane)
+	if not_equal {
+		mask = vector(p, .Xor, mask, vector(p, .Eq, left, left, lane), lane)
+	}
+	return lb_store_simd_v128(p, mask, type)
+}
+
+// The 16 bytes fold as two words and then by halves down to one lane.
+lb_emit_simd_reduce_bits :: proc(
+	p: ^lbProcedure,
+	op: checker.TokenKind,
+	vector: lbValue,
+	type: ^Type,
+) -> lbValue {
+	assert(op == .Token_And || op == .Token_Or)
+	assert(!vector.is_address && checker.is_type_pointer(vector.type))
+	words: [2]lbValue
+	for &word, i in words {
+		ptr := lb_offset_pointer(p, vector, checker.t_u64, i64(i) * 8)
+		word = lb_emit_load_storage(p, {node = ptr.node, type = checker.t_u64})
+	}
+	bits := lb_emit_arith(p, op, words[0], words[1], checker.t_u64)
+	for shift := u64(32);
+	    shift >= u64(8 * checker.type_size_of(type));
+	    shift /= 2 {
+		folded := lb_emit_int_lshr_bits(p, bits, shift)
+		bits = lb_emit_arith(p, op, bits, folded, checker.t_u64)
+	}
+	return lb_emit_conv(p, bits, type)
 }
 
 // Lanes whose condition byte is nonzero take the first value. The mask is
@@ -942,6 +974,7 @@ lb_emit_simd_extract_bits :: proc(
 	p: ^lbProcedure,
 	vector: lbValue,
 	is_msbs: bool,
+	lane: bac.Lane_Type,
 	type: ^Type,
 ) -> lbValue {
 	op: bac.Un_Op = .Simd_Extract_Msbs if is_msbs else .Simd_Extract_Lsbs
@@ -951,7 +984,7 @@ lb_emit_simd_extract_bits :: proc(
 		op,
 		.I32,
 		lb_load_simd_v128(p, vector),
-		lane = .I8,
+		lane = lane,
 	)
 	return lb_emit_conv(p, {lb_retain(p, bits), checker.t_u32, false, nil}, type)
 }

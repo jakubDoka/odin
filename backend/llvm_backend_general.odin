@@ -6,10 +6,10 @@ import "core:fmt"
 import "core:strings"
 import "core:sync"
 
-// Honouring #force_inline by default keeps every procedure's stencil until the
-// inline stage, which raises peak memory. Build with -define:FORCED_INLINE=false
-// to go back to inlining only under -dev-inline, or pass -dev-opt at run time.
-LB_FORCED_INLINE_BY_DEFAULT :: #config(FORCED_INLINE, true)
+// Honouring #force_inline without -dev-inline keeps every procedure's stencil
+// until the inline stage, which raises peak memory, so it is opt-in with
+// -define:FORCED_INLINE=true.
+LB_FORCED_INLINE_BY_DEFAULT :: #config(FORCED_INLINE, false)
 
 // Odin/src/llvm_backend_general.cpp:412-598
 lb_init_generator :: proc(gen: ^lbGenerator, c: ^checker.Checker) -> bool {
