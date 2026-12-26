@@ -2253,6 +2253,10 @@ lb_seal_procedure :: proc(p: ^lbProcedure, flags: bac.Opt_Flags) {
 
 lb_optimize_graph :: proc(ir: ^bac.Proc) {
 	hints := amd64.OPT_HINTS
+	// Select if-conversion is correct here but no heuristic tried made the
+	// self-built compiler faster single-threaded: converting broadly removes
+	// ~1.6% of branch misses for ~1.2% more instructions, converting only
+	// orderings of two runtime values removes none and costs ~0.3% cycles.
 	hints.select_types = {}
 	ssa.opt({ir, hints})
 }
