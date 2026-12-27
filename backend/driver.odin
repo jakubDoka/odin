@@ -1,13 +1,13 @@
 package backend
 
-import "../host"
 import "../checker"
+import "../host"
+import jobs "../pool"
 import "../vendored/odin-son/bac"
-import "core:reflect"
 import "core:fmt"
+import "core:reflect"
 import "core:slice"
 import "core:strings"
-import jobs "../pool"
 
 lb_emit_c_scalar_call :: proc(
 	p: ^lbProcedure,
@@ -21,13 +21,7 @@ lb_emit_c_scalar_call :: proc(
 		assert(found.kind == .Proc)
 		imported := m.elf_procs[found.id].binding == .Undefined
 		lb_unlock_symbols(m)
-		return lb_emit_call(
-			p,
-			found.id,
-			args,
-			result,
-			imported,
-		)
+		return lb_emit_call(p, found.id, args, result, imported)
 	}
 
 	types: [3]^Type
@@ -57,6 +51,7 @@ dev_inline: bool
 // Comma-separated bac pass names, or "none", replacing the default pass set.
 dev_opt: string
 show_stats: bool
+unconstrained_dbg_memopt: bool
 
 lb_dev_first_matches :: proc(name: string) -> bool {
 	for s in dev_first_procs do if strings.contains(name, s) do return true
@@ -84,7 +79,11 @@ build_object :: proc(
 	if dev_opt != "" {
 		flags, ok := lb_parse_opt_flags(dev_opt)
 		if !ok {
-			host.eprintfln("odinc2: -dev-opt:%s is not a list of %v names or none", dev_opt, typeid_of(bac.Opt_Flag))
+			host.eprintfln(
+				"odinc2: -dev-opt:%s is not a list of %v names or none",
+				dev_opt,
+				typeid_of(bac.Opt_Flag),
+			)
 			return false
 		}
 		m.abi_opt_flags = flags
@@ -93,7 +92,10 @@ build_object :: proc(
 	if .Inline in m.abi_opt_flags do m.inline_procs.allocator = m.allocator
 	pool: lbBackendPool
 	_, pool.profile = host.api->getenv("ODINC2_BACKEND_STATS", context.allocator)
-	_, pool.trace = host.api->getenv("ODINC2_BACKEND_TIMELINE", context.allocator)
+	_, pool.trace = host.api->getenv(
+		"ODINC2_BACKEND_TIMELINE",
+		context.allocator,
+	)
 	pool.profile = pool.profile || pool.trace
 	pool.show_stats = show_stats
 	m.backend_pool = &pool
@@ -155,7 +157,10 @@ log_stats :: proc(ctx: ^bac.Stats) {
 	}
 }
 
-lb_report_backend_timing :: proc(pool: ^lbBackendPool, elapsed: host.Duration) {
+lb_report_backend_timing :: proc(
+	pool: ^lbBackendPool,
+	elapsed: host.Duration,
+) {
 	t := pool.timing
 	idle: host.Duration
 	bodies_created := pool.serial_worker.bodies_created
@@ -166,9 +171,19 @@ lb_report_backend_timing :: proc(pool: ^lbBackendPool, elapsed: host.Duration) {
 	ms :: host.duration_milliseconds
 	host.eprintf(
 		"odinc2 backend: total_ms=%.2f prelude_ms=%.2f lower_ms=%.2f serial_tail_ms=%.2f graph_ms=%.2f inline_ms=%.2f emit_ms=%.2f elf_ms=%.2f worker_idle_ms=%.2f bodies_created=%d largest_ready_ms=%.2f scc_done_ms=%.2f largest=%s\n",
-		ms(elapsed), ms(t.prelude), ms(t.lowering), ms(t.serial_tail),
-		ms(t.call_graph), ms(t.inline), ms(t.emission), ms(t.elf), ms(idle),
-		bodies_created, ms(t.largest_ready), ms(t.scc_done), t.largest_name,
+		ms(elapsed),
+		ms(t.prelude),
+		ms(t.lowering),
+		ms(t.serial_tail),
+		ms(t.call_graph),
+		ms(t.inline),
+		ms(t.emission),
+		ms(t.elf),
+		ms(idle),
+		bodies_created,
+		ms(t.largest_ready),
+		ms(t.scc_done),
+		t.largest_name,
 	)
 	if pool.worklist.largest != nil {
 		host.eprintf(
@@ -177,16 +192,28 @@ lb_report_backend_timing :: proc(pool: ^lbBackendPool, elapsed: host.Duration) {
 			pool.worklist.largest.name,
 		)
 		for &worker, i in pool.workers {
-			host.eprintf("odinc2 backend worker %d: busy_ms=%.2f idle_ms=%.2f\n", i, ms(worker.busy), ms(t.lowering - worker.busy))
+			host.eprintf(
+				"odinc2 backend worker %d: busy_ms=%.2f idle_ms=%.2f\n",
+				i,
+				ms(worker.busy),
+				ms(t.lowering - worker.busy),
+			)
 			for span in worker.spans {
-				host.eprintf("odinc2 backend span %d %.3f %.3f\n", i, ms(span.begin), ms(span.end))
+				host.eprintf(
+					"odinc2 backend span %d %.3f %.3f\n",
+					i,
+					ms(span.begin),
+					ms(span.end),
+				)
 			}
 		}
 	}
 	if t.emission_longest > 0 {
 		host.eprintf(
 			"odinc2 backend emission: worker_ms=%.2f longest_ms=%.2f longest=%s\n",
-			ms(t.emission_worker_time), ms(t.emission_longest), t.emission_longest_name,
+			ms(t.emission_worker_time),
+			ms(t.emission_longest),
+			t.emission_longest_name,
 		)
 	}
 }
@@ -215,7 +242,13 @@ lb_write_object :: proc(m: ^lbModule, path, init_fullpath: string) -> bool {
 // them, so the object instead orders procedures and named data by name and
 // anonymous data by first use from them. Anonymous data nothing uses is
 // dropped: it is local, and nothing but that order would tell it apart.
-lb_canonical_symbols :: proc(procs: []Elf_Proc, data: []Elf_Data) -> ([]Elf_Proc, []Elf_Data) {
+lb_canonical_symbols :: proc(
+	procs: []Elf_Proc,
+	data: []Elf_Data,
+) -> (
+	[]Elf_Proc,
+	[]Elf_Data,
+) {
 	NONE :: max(u32)
 	Symbols :: struct {
 		procs: []Elf_Proc,
@@ -254,7 +287,8 @@ lb_canonical_symbols :: proc(procs: []Elf_Proc, data: []Elf_Data) -> ([]Elf_Proc
 
 	for key in proc_keys {
 		for rel in procs[key.id].out.relocs {
-			if rel.kind == .Tls || (rel.kind == .Global && rel.id < bac.RELOC_BIG_CONSTANT_BASE) {
+			if rel.kind == .Tls ||
+			   (rel.kind == .Global && rel.id < bac.RELOC_BIG_CONSTANT_BASE) {
 				visit(&order, data_id, rel.id)
 			}
 		}

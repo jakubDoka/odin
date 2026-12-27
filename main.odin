@@ -26,6 +26,7 @@ Command_Flags :: struct {
 	dev_only_procs:            bool `usage:"With -dev-first-proc, stop after lowering the matching procedures, before inlining; writes no object"`,
 	dev_inline:                bool `usage:"Also inline the direct calls the size heuristic picks; #force_inline is honoured without it"`,
 	dev_opt:                   string `usage:"Replace the bac pass set: comma-separated Opt_Flag names (Sccp,Local_Peeps,Mem_Opt,Loop_Opt,Widen,Inline) or none"`,
+	unconstrained_dbg_memopt:  bool,
 	unsupported:               string,
 	show_stats:                bool `usage:"Print bac's optimisation statistics to stderr after writing the object"`,
 	file:                      bool,
@@ -246,6 +247,7 @@ run :: proc(args: []string) -> int {
 		backend.dev_only_procs = options.dev_only_procs
 		backend.dev_inline = options.dev_inline
 		backend.dev_opt = options.dev_opt
+		backend.unconstrained_dbg_memopt = options.unconstrained_dbg_memopt
 		backend.show_stats = options.show_stats
 		if !backend.build_object(
 			c,

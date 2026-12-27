@@ -919,9 +919,21 @@ lb_emit_simd_splat :: proc(
 	}
 	word := lb_emit_int_cast_unsigned_bits(p, elem, checker.t_u32)
 	if lane != .I32 {
-		word = lb_emit_binop(p, .Mul, word, lb_const_int(p, checker.t_u32, PATTERN[lane]))
+		word = lb_emit_binop(
+			p,
+			.Mul,
+			word,
+			lb_const_int(p, checker.t_u32, PATTERN[lane]),
+		)
 	}
-	splat := bac.add_un_op(&p.ir, "simd.splat", .Splat, .V128, word.node, lane = .I32)
+	splat := bac.add_un_op(
+		&p.ir,
+		"simd.splat",
+		.Splat,
+		.V128,
+		word.node,
+		lane = .I32,
+	)
 	return lb_store_simd_v128(p, lb_retain(p, splat), type), true
 }
 
@@ -988,8 +1000,15 @@ lb_emit_simd_select_bytes :: proc(
 	mask := lb_load_simd_v128(p, cond)
 	x := lb_load_simd_v128(p, on_true)
 	y := lb_load_simd_v128(p, on_false)
-	vector :: proc(p: ^lbProcedure, op: bac.Bin_Op, a, b: bac.Node_ID) -> bac.Node_ID {
-		return lb_retain(p, bac.add_bin_op(&p.ir, "simd.select", op, .V128, a, b, lane = .I8))
+	vector :: proc(
+		p: ^lbProcedure,
+		op: bac.Bin_Op,
+		a, b: bac.Node_ID,
+	) -> bac.Node_ID {
+		return lb_retain(
+			p,
+			bac.add_bin_op(&p.ir, "simd.select", op, .V128, a, b, lane = .I8),
+		)
 	}
 	zero := vector(p, .Xor, mask, mask)
 	is_zero := vector(p, .Eq, mask, zero)
@@ -2128,7 +2147,12 @@ lb_emit_store :: proc(p: ^lbProcedure, addr: lbAddr, value: lbValue) {
 		// An all-zero aggregate is a memset, not a copy from zeroed data.
 		image := value.static_value.image
 		if len(image.relocs) == 0 && slice.all_of(image.bytes, 0) {
-			lb_mem_zero_ptr(p, addr, addr.type, u32(checker.type_align_of(addr.type)))
+			lb_mem_zero_ptr(
+				p,
+				addr,
+				addr.type,
+				u32(checker.type_align_of(addr.type)),
+			)
 			return
 		}
 	}
@@ -2279,6 +2303,7 @@ lb_seal_procedure :: proc(p: ^lbProcedure, flags: bac.Opt_Flags) {
 	for scope in p.retained do bac.unpin(&p.ir, scope)
 	p.finished = true
 	p.ir.opt_flags = flags &~ {.Inline}
+	p.ir.unconstrained_dbg_memopt = unconstrained_dbg_memopt
 }
 
 lb_optimize_graph :: proc(ir: ^bac.Proc) {
