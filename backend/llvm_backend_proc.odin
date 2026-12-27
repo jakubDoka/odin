@@ -299,6 +299,38 @@ lb_create_dummy_procedure :: proc(
 	return p
 }
 
+// Odin/src/llvm_backend_proc.cpp:684-699
+lb_set_debug_position_to_procedure_begin :: proc(p: ^lbProcedure) {
+	if !p.ir.has_dbg {
+		return
+	}
+	pos: checker.TokenPos
+	if p.body != nil {
+		pos = checker.ast_token(p.body).pos
+	} else if p.type_expr != nil {
+		pos = checker.ast_token(p.type_expr).pos
+	} else if p.entity != nil {
+		pos = p.entity.token.pos
+	}
+	lb_set_debug_pos(p, pos)
+}
+
+// Odin/src/llvm_backend_proc.cpp:701-716
+lb_set_debug_position_to_procedure_end :: proc(p: ^lbProcedure) {
+	if !p.ir.has_dbg {
+		return
+	}
+	pos: checker.TokenPos
+	if p.body != nil {
+		pos = checker.ast_end_token(p.body).pos
+	} else if p.type_expr != nil {
+		pos = checker.ast_end_token(p.type_expr).pos
+	} else if p.entity != nil {
+		pos = p.entity.token.pos
+	}
+	lb_set_debug_pos(p, pos)
+}
+
 // NOTE(bill): A memcpy of a small parameter becomes one wide load. That load cannot be store-forwarded
 // from the caller's narrower field stores and stalls. Copy a few scalar fields one at a time instead.
 // 720–758; B5 fresh: ABI parameter-copy policy and Odin field layout.
@@ -319,6 +351,7 @@ lb_copy_small_parameter :: proc(
 // 760–1020; B5 fresh: ABI prologue on the B1 entry/parameter primitives.
 lb_begin_procedure_body :: proc(p: ^lbProcedure) {
 	lb_abi_open_body(p)
+	lb_set_debug_position_to_procedure_begin(p)
 	context.allocator = p.module.allocator
 	ft := p.abi_function_type
 	assert(ft != nil)
@@ -376,6 +409,7 @@ lb_begin_procedure_body :: proc(p: ^lbProcedure) {
 			{context.allocator = p.allocator
 				checker.map_set(&p.direct_parameters, e, param)}
 		}
+		lb_add_debug_local_variable(p, ptr.node, e.type, e.token)
 		lb_add_entity_local(p, e, ptr)
 	}
 	if ft.has_context {
@@ -435,10 +469,12 @@ lb_copy_indirect_arg_if_aliased :: proc(
 // 1201–1240; B5 fresh: implicit return and CFG completion on B1.
 lb_end_procedure_body :: proc(p: ^lbProcedure) {
 	assert(p.abi_body != nil && lb_curr_procedure == p)
+	lb_set_debug_position_to_procedure_begin(p)
 	if p.current != nil &&
 	   !p.current.terminated &&
 	   p.abi_function_type.result.type == nil {
 		if len(p.defer_stmts) > 0 do lb_emit_defer_stmts(p, lbDeferExit_Return, nil, p.body)
+		lb_set_debug_position_to_procedure_end(p)
 		if p.current != nil && !p.current.terminated do lb_emit_return(p)
 	}
 	for block in p.blocks {

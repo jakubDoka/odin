@@ -107,7 +107,7 @@ build_object :: proc(
 	elf_begin: host.Tick
 	if pool.profile do elf_begin = host.tick_now()
 	defer if pool.profile do pool.timing.elf = host.tick_since(elf_begin)
-	ok := lb_write_object(m, path)
+	ok := lb_write_object(m, path, c.parser.init_fullpath)
 	if pool.show_stats do lb_log_worker_stats(&pool)
 	return ok
 }
@@ -200,10 +200,10 @@ lb_parse_opt_flags :: proc(list: string) -> (flags: bac.Opt_Flags, ok: bool) {
 	return flags, true
 }
 
-lb_write_object :: proc(m: ^lbModule, path: string) -> bool {
+lb_write_object :: proc(m: ^lbModule, path, init_fullpath: string) -> bool {
 	context.allocator, _ = host.scratch_begin(m.allocator)
 	procs, data := lb_canonical_symbols(m.elf_procs[:], m.elf_data[:])
-	object := emit_elf(procs, data)
+	object := emit_elf(procs, data, checker.IS_ODIN_DEBUG(), init_fullpath)
 	if err := host.api->write_file(path, object); err != .None {
 		host.eprintf("Could not write %s: %v\n", path, err)
 		return false

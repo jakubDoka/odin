@@ -32,6 +32,7 @@ Command_Flags :: struct {
 	no_entry_point:            bool,
 	disable_assert:            bool,
 	no_bounds_check:           bool,
+	debug:                     bool `usage:"Emit DWARF line, procedure and variable info and .eh_frame unwind tables"`,
 	target:                    string,
 	microarch:                 string,
 	target_features:           string,
@@ -276,6 +277,7 @@ apply_flags :: proc(
 	bc.json_errors = options.json_errors
 	bc.ODIN_DISABLE_ASSERT = options.disable_assert
 	bc.no_bounds_check = options.no_bounds_check
+	bc.ODIN_DEBUG = options.debug
 
 	if !options.no_escape_analysis || !options.no_atomic_analysis {
 		fmt.eprintln("Escape and atomic analysis are unavailable in odinc2")

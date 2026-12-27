@@ -4036,6 +4036,11 @@ lb_build_stmt :: proc(p: ^lbProcedure, node: ^checker.Ast) {
 		return
 	}
 
+	// The enclosing statement's trailing code (loop steps, merges) keeps its own line.
+	prev_sloc := p.ir.curret_sloc
+	defer p.ir.curret_sloc = prev_sloc
+	lb_set_debug_pos(p, checker.ast_token(node).pos)
+
 	prev_state_flags := p.state_flags
 	defer p.state_flags = prev_state_flags
 

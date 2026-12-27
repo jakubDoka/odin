@@ -102,6 +102,9 @@ lb_begin_graph :: proc(
 	p.load_addresses = make(map[bac.Node_ID]lbAddr, allocator)
 	p.address_info = make(map[bac.Node_ID]lbAddressInfo, allocator)
 	p.compound_locals = make(map[^checker.Ast]lbAddr, allocator)
+	// Every node carries a source location slot once this is set, so it has to
+	// precede the first node.
+	p.ir.has_dbg = checker.IS_ODIN_DEBUG()
 	p.root_mem = ssa.start_proc(&p.ir, graph, temps)
 	// NOTE: tools/backend-spike builds procedures without a module
 	if p.module != nil do p.ir.stats = lb_worker_stats(p.module.backend_pool)
@@ -117,6 +120,32 @@ lb_begin_graph :: proc(
 	p.exit.terminated = true
 	lb_start_block(p, p.entry)
 
+}
+
+// Odin/src/llvm_backend_debug.cpp `lb_debug_location_from_token_pos`: nodes
+// created from here on carry `pos` into the line table.
+lb_set_debug_pos :: proc(p: ^lbProcedure, pos: checker.TokenPos) {
+	if !p.ir.has_dbg || pos.file_id == 0 do return
+	p.ir.curret_sloc = {
+		file = u32(pos.file_id),
+		line = u32(pos.line),
+		col  = u32(pos.column),
+	}
+	// The prologue is attributed to the entry, which exists before any position.
+	entry := bac.get_sloc(&p.ir, p.ir.entry)
+	if entry.line == 0 do entry^ = p.ir.curret_sloc
+}
+
+// Odin/src/llvm_backend_debug.cpp `lb_add_debug_local_variable`: bac keeps a
+// declared local in its stack slot so the debugger can always read it.
+lb_add_debug_local_variable :: proc(
+	p: ^lbProcedure,
+	ptr: bac.Node_ID,
+	type: ^Type,
+	token: checker.Token,
+) {
+	if !p.ir.has_dbg || token.string == "" || checker.is_blank_ident(token) do return
+	ssa.decl_local(&p.ir, ptr, token.string, u64(uintptr(type)))
 }
 
 lb_scalar_arg_spilled :: proc(used: ^[2]int, dt: bac.Node_Datatype) -> bool {
@@ -1972,6 +2001,7 @@ lb_add_local_entity :: proc(
 	}
 	addr := lb_add_local_aligned(p, name, type, zero_init, alignment)
 	lb_add_entity_local(p, e, lb_addr_get_ptr(p, addr))
+	if e != nil do lb_add_debug_local_variable(p, addr.node, type, e.token)
 	return addr
 }
 
