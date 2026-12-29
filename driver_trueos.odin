@@ -116,6 +116,7 @@ trueos_main :: proc "c" (argc: uintptr, argv: [^]cstring) -> i32 {
 	args := make([]string, argc_after_program, allocator)
 	defer delete(args, allocator)
 	for i in 0..<argc_after_program do args[i] = string(argv[i+1])
+	if len(args) == 2 && args[0] == "--ide-build" do return ide_build(args[1])
 	return i32(run(args))
 }
 
@@ -158,6 +159,10 @@ api_release :: proc(a: ^host.Api, ptr: rawptr, size: uint) {
 }
 
 api_write :: proc(a: ^host.Api, stream: host.Stream, data: []u8) {
+	if stream == .Stderr && ide_diagnostics_active {
+		ide_capture(data)
+		return
+	}
 	platform.write(1 if stream == .Stdout else 2, data)
 }
 
@@ -284,6 +289,84 @@ Driver_Source_State :: struct {
 
 source_state: Driver_Source_State
 
+Memory_Source_File :: struct {
+	path:  string,
+	bytes: []u8,
+}
+
+@(private = "file")
+memory_source_files: []Memory_Source_File
+
+driver_set_memory_sources :: proc(files: []Memory_Source_File) {
+	memory_source_files = files
+}
+
+MEMORY_SOURCE_ROOT :: "/ide-source"
+
+@(private = "file")
+memory_source_path :: proc(path: string) -> bool {
+	return path == MEMORY_SOURCE_ROOT || strings.has_prefix(path, MEMORY_SOURCE_ROOT + "/")
+}
+
+@(private = "file")
+memory_source_normalize :: proc(path: string, allocator: runtime.Allocator) -> (string, bool) {
+	if !memory_source_path(path) do return "", false
+	parts := make([dynamic]string, 0, 0, allocator)
+	defer delete(parts)
+	cursor := path
+	for part in strings.split_iterator(&cursor, "/") {
+		if part == "" || part == "." do continue
+		if part == ".." {
+			if len(parts) == 0 do return "", false
+			resize(&parts, len(parts) - 1)
+			continue
+		}
+		append(&parts, part)
+	}
+	if len(parts) == 0 || parts[0] != "ide-source" do return "", false
+	result := strings.join(parts[:], "/", allocator)
+	prefixed := strings.concatenate({"/", result}, allocator)
+	delete(result, allocator)
+	return prefixed, true
+}
+
+@(private = "file")
+memory_source_kind :: proc(path: string) -> (platform.Node_Kind, bool) {
+	normalized, ok := memory_source_normalize(path, runtime.heap_allocator())
+	if !ok do return .File, false
+	defer delete(normalized, runtime.heap_allocator())
+	prefix := strings.concatenate({normalized, "/"}, runtime.heap_allocator())
+	defer delete(prefix, runtime.heap_allocator())
+	for file in memory_source_files {
+		if file.path == normalized do return .File, true
+		if strings.has_prefix(file.path, prefix) do return .Directory, true
+	}
+	return .File, false
+}
+
+@(private = "file")
+memory_source_identity :: proc(path: string) -> Source_FS_Key {
+	hash: u64 = 14695981039346656037
+	for byte in transmute([]u8)path {
+		hash = (hash ~ u64(byte)) * 1099511628211
+	}
+	return {domain = 0x69646573, record = hash}
+}
+
+@(private = "file")
+memory_source_read :: proc(path: string, allocator: runtime.Allocator) -> ([]u8, bool) {
+	normalized, ok := memory_source_normalize(path, runtime.heap_allocator())
+	if !ok do return nil, false
+	defer delete(normalized, runtime.heap_allocator())
+	for file in memory_source_files {
+		if file.path != normalized do continue
+		bytes := make([]u8, len(file.bytes), allocator)
+		copy(bytes, file.bytes)
+		return bytes, true
+	}
+	return nil, false
+}
+
 @(private = "file")
 memory_entry_bytes: []u8
 
@@ -331,6 +414,19 @@ source_error_from_file :: proc(err: Driver_File_Error) -> host.Source_Error {
 
 @(private = "file")
 source_canonical :: proc(path: string, allocator: runtime.Allocator) -> (string, host.Source_Error) {
+	if memory_source_path(path) {
+		normalized, ok := memory_source_normalize(path, allocator)
+		if !ok do return "", .Invalid
+		if _, found := memory_source_kind(normalized); !found {
+			delete(normalized, allocator)
+			return "", .Not_Found
+		}
+		if !source_allowed(normalized) {
+			delete(normalized, allocator)
+			return "", .Sandbox_Denied
+		}
+		return normalized, .None
+	}
 	normalized, ok := api_realpath(nil, path, allocator)
 	if !ok do return "", .Not_Found
 	if !source_allowed(normalized) {
@@ -396,6 +492,20 @@ source_resolve_package :: proc(user_data: rawptr, importer: host.Package_ID, spe
 	canonical, err := source_canonical(tmp, runtime.heap_allocator())
 	if err != .None do return 0, "", err
 	defer delete(canonical, runtime.heap_allocator())
+	if memory_source_path(canonical) {
+		kind, found := memory_source_kind(canonical)
+		if !found do return 0, "", .Not_Found
+		is_file := importer == 0 && source_state.single_file
+		if kind != .Directory && !is_file do return 0, "", .Not_Package
+		key := memory_source_identity(canonical)
+		if id, ok := source_state.pkg_by_identity[key]; ok {
+			return id, strings.clone(canonical, allocator), .None
+		}
+		id := host.Package_ID(len(source_state.pkg_paths) + 1)
+		source_state.pkg_by_identity[key] = id
+		append(&source_state.pkg_paths, strings.clone(canonical, runtime.heap_allocator()))
+		return id, strings.clone(canonical, allocator), .None
+	}
 	meta, meta_err := platform.metadata(canonical, runtime.heap_allocator())
 	if meta_err != .None do return 0, "", source_error_from_file(file_error(meta_err))
 	is_file := importer == 0 && source_state.single_file
@@ -419,8 +529,16 @@ source_last_basename :: proc(path: string) -> string {
 
 @(private = "file")
 source_emit_file :: proc(path, name: string, allocator: runtime.Allocator, sink: host.Package_File_Sink, sink_data: rawptr) -> host.Source_Error {
-	bytes, err := platform.read_file(path, allocator)
-	if err != .None do return source_error_from_file(file_error(err))
+	bytes: []u8
+	if memory_source_path(path) {
+		loaded, found := memory_source_read(path, allocator)
+		if !found do return .Not_Found
+		bytes = loaded
+	} else {
+		loaded, err := platform.read_file(path, allocator)
+		if err != .None do return source_error_from_file(file_error(err))
+		bytes = loaded
+	}
 	if meta, meta_err := platform.metadata(path, runtime.heap_allocator()); meta_err == .None {
 		remember_input_identity(path, {u64(meta.root_id), meta.file_id})
 	}
@@ -446,6 +564,24 @@ source_stream_package :: proc(user_data: rawptr, pkg: host.Package_ID, allocator
 	i := int(pkg) - 1
 	if i < 0 || i >= len(source_state.pkg_paths) do return .Not_Found
 	path := source_state.pkg_paths[i]
+	if memory_source_path(path) {
+		kind, found := memory_source_kind(path)
+		if !found do return .Not_Found
+		if kind == .File {
+			name := source_last_basename(path)
+			if !strings.has_suffix(name, ".odin") do return .Not_Package
+			return source_emit_file(path, name, allocator, sink, sink_data)
+		}
+		prefix := strings.concatenate({path, "/"}, runtime.heap_allocator())
+		defer delete(prefix, runtime.heap_allocator())
+		for file in memory_source_files {
+			if !strings.has_prefix(file.path, prefix) do continue
+			name := file.path[len(prefix):]
+			if strings.index_byte(name, '/') >= 0 || !strings.has_suffix(name, ".odin") do continue
+			if err := source_emit_file(file.path, name, allocator, sink, sink_data); err != .None do return err
+		}
+		return .None
+	}
 	meta, err := platform.metadata(path, runtime.heap_allocator())
 	if err != .None do return source_error_from_file(file_error(err))
 	if meta.kind != .Directory {
@@ -479,6 +615,11 @@ source_load_asset :: proc(user_data: rawptr, origin: host.Origin_ID, relative_na
 	path, err := source_asset_path(origin, relative_name)
 	if err != .None do return nil, err
 	defer delete(path, runtime.heap_allocator())
+	if memory_source_path(path) {
+		bytes, found := memory_source_read(path, allocator)
+		if !found do return nil, .Not_Found
+		return bytes, .None
+	}
 	bytes, read_err := platform.read_file(path, allocator)
 	if read_err != .None do return nil, source_error_from_file(file_error(read_err))
 	return bytes, .None
@@ -488,6 +629,19 @@ source_stream_asset_dir :: proc(user_data: rawptr, origin: host.Origin_ID, relat
 	path, err := source_asset_path(origin, relative_name)
 	if err != .None do return err
 	defer delete(path, runtime.heap_allocator())
+	if memory_source_path(path) {
+		prefix := strings.concatenate({path, "/"}, runtime.heap_allocator())
+		defer delete(prefix, runtime.heap_allocator())
+		for file in memory_source_files {
+			if !strings.has_prefix(file.path, prefix) do continue
+			name := file.path[len(prefix):]
+			if strings.index_byte(name, '/') >= 0 do continue
+			bytes, found := memory_source_read(file.path, allocator)
+			if !found do return .Not_Found
+			if !sink(sink_data, host.Asset_File{name = name, bytes = bytes}) do return .Invalid
+		}
+		return .None
+	}
 	entries, list_err := platform.list_dir(path, runtime.heap_allocator(), runtime.heap_allocator())
 	if list_err != .None do return source_error_from_file(file_error(list_err))
 	for entry in entries {

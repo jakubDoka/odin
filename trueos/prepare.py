@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TRUEOS_DIR = ROOT / 'trueos'
 BUILD = TRUEOS_DIR / 'build'
 SDK = Path(sys.argv[1]).resolve()
-ODIN_SON_TRUEOS = ROOT.parent / 'odin-son/trueos'
+TRUEOS_ADAPTERS = TRUEOS_DIR
 
 def overlay(source, dest, replace=()):
     dest.mkdir(parents=True, exist_ok=True)
@@ -34,6 +34,7 @@ for name in (
     'driver_linux.odin',
     'driver_trueos.odin',
     'embedded.odin',
+    'ide_build.odin',
     'trueos_tui.odin',
     'formatter.source',
     'textlab.source',
@@ -57,7 +58,7 @@ for test in stage.rglob('*_test.odin'):
 # Stage the repository's language-neutral TRUEOS bindings.
 shutil.copytree(ROOT / 'platform', stage / 'platform', dirs_exist_ok=True)
 
-# Prepare disposable SDK overlay reusing odin-son's TRUEOS adapters.
+# Prepare the disposable SDK overlay with this repository's TRUEOS adapters.
 sdk = BUILD / 'sdk'
 if sdk.exists():
     shutil.rmtree(sdk)
@@ -66,14 +67,14 @@ if (sdk / 'core').is_symlink():
     (sdk / 'core').unlink()
 overlay(SDK / 'core', sdk / 'core', ('fmt',))
 
-shutil.copy2(ODIN_SON_TRUEOS / 'runtime.odin', sdk / 'base/runtime/os_specific_freestanding.odin')
-shutil.copy2(ODIN_SON_TRUEOS / 'heap.odin', sdk / 'base/runtime/heap_allocator_other.odin')
-shutil.copy2(ODIN_SON_TRUEOS / 'fmt.odin', sdk / 'core/fmt/fmt_trueos.odin')
+shutil.copy2(TRUEOS_ADAPTERS / 'runtime.odin', sdk / 'base/runtime/os_specific_freestanding.odin')
+shutil.copy2(TRUEOS_ADAPTERS / 'heap.odin', sdk / 'base/runtime/heap_allocator_other.odin')
+shutil.copy2(TRUEOS_ADAPTERS / 'fmt.odin', sdk / 'core/fmt/fmt_trueos.odin')
 
 # A freestanding assertion must still identify itself. Upstream deliberately
 # leaves this branch empty and immediately traps, which turns every compiler
 # assertion into an unexplained #UD. TRUEOS already provides stderr_write via
-# odin-son's runtime, so use the normal source location and message printer.
+# runtime, so use the normal source location and message printer.
 runtime_core = sdk / 'base/runtime/core.odin'
 runtime_core_text = runtime_core.read_text()
 no_assert_message = '''when ODIN_OS == .Freestanding {
@@ -114,12 +115,34 @@ udiv.write_text(udiv_text.replace(small, 'case n_hi == 0 && d_hi == 0:'))
 if (sdk / 'core/mem').is_symlink():
     (sdk / 'core/mem').unlink()
 overlay(SDK / 'core/mem', sdk / 'core/mem', ('virtual',))
-shutil.copy2(ODIN_SON_TRUEOS / 'virtual.odin', sdk / 'core/mem/virtual/virtual_other.odin')
+shutil.copy2(TRUEOS_ADAPTERS / 'virtual.odin', sdk / 'core/mem/virtual/virtual_other.odin')
 
 if (sdk / 'core/sync').is_symlink():
     (sdk / 'core/sync').unlink()
 overlay(SDK / 'core/sync', sdk / 'core/sync')
-shutil.copy2(ODIN_SON_TRUEOS / 'sync.odin', sdk / 'core/sync/thread_trueos.odin')
+shutil.copy2(TRUEOS_ADAPTERS / 'sync.odin', sdk / 'core/sync/thread_trueos.odin')
+
+# sysinfo has operating-system probes but no generic freestanding provider.
+(sdk / 'core/sys/info/sysinfo_trueos.odin').write_text('''#+build freestanding
+package sysinfo
+
+import "base:runtime"
+
+@(private)
+_cpu_core_count :: proc "contextless" () -> (physical: int, logical: int, ok: bool) {
+	return 0, 0, false
+}
+
+@(private)
+_ram_stats :: proc "contextless" () -> (total_ram, free_ram, total_swap, free_swap: i64, ok: bool) {
+	return 0, 0, 0, 0, false
+}
+
+@(private)
+_os_version :: proc (allocator: runtime.Allocator, loc := #caller_location) -> (res: OS_Version, ok: bool) {
+	return {}, false
+}
+''')
 
 # Freestanding stubs for core:c/libc constants/types and core:thread._IS_SUPPORTED.
 if (sdk / 'core/c').is_symlink():

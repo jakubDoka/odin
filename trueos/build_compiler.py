@@ -18,7 +18,7 @@ def build_seed(stage, sdk):
         'SDK_ARCHIVE_PATH :: "odin-sources.tar.lz4"\n'
         'SDK_ARCHIVE_ID :: "dev-2026-12a"\n'
     )
-    print('Odin source archive: local apps/odinc/odin-sources.tar.lz4')
+    print('Odin SDK fallback archive: local apps/odinc/odin-sources.tar.lz4')
 
 
 def main():
@@ -54,9 +54,18 @@ def main():
     ]
     subprocess.run(command, check=True, env=dict(os.environ, ODIN_ROOT=BUILD / 'sdk'))
 
-    packer = Path(os.environ.get('ODIN_SON_DIR', ROOT.parent / 'odin-son')) / 'trueos/package.py'
+    packer = ROOT / 'trueos/package.py'
     blueprint = BUILD / 'odinc.bp'
     package = ['python3', packer, raw, blueprint]
+    if args.embed_sdk:
+        # The runtime compiler needs the same freestanding source overlay that
+        # builds it so IDE projects can import base/core without installing a
+        # second archive into the compiler's app directory.
+        package_sdk = BUILD / 'sdk-package'
+        if package_sdk.exists():
+            shutil.rmtree(package_sdk)
+        shutil.copytree(BUILD / 'sdk', package_sdk, symlinks=False)
+        package += ['--sdk', package_sdk]
     subprocess.run(package, check=True)
 
 
