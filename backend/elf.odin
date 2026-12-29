@@ -836,7 +836,7 @@ emit_elf :: proc(
 		put(info, u32(0))
 
 		types: Debug_Types
-		types.index = make(map[Debug_Type]int)
+		types.index = make(map[Debug_Type_Key]int)
 		for prc in procs {
 			for loc in prc.out.dbg_locs do debug_type_ref(&types, debug_type_of(loc.type))
 		}
@@ -870,7 +870,7 @@ emit_elf :: proc(
 
 				uleb(info, u64(Dw_Abbrev.Variable))
 				put_str(info, loc.name)
-				put(info, type_offsets[types.index[debug_type_of(loc.type)]])
+				put(info, type_offsets[debug_type_ref(&types, debug_type_of(loc.type))])
 				uleb(info, u64(len(expr)))
 				append(info, ..expr[:])
 			}
@@ -969,9 +969,17 @@ emit_elf :: proc(
 		is_ptr: bool,
 	}
 
+	// The checker creates structurally identical types more than once, and
+	// which copy a procedure sees depends on thread timing, so types are keyed
+	// by their canonical identity (the typeid hash) and never by pointer.
+	Debug_Type_Key :: struct {
+		hash:   u64,
+		is_ptr: bool,
+	}
+
 	Debug_Types :: struct {
 		list:  [dynamic]Debug_Type,
-		index: map[Debug_Type]int,
+		index: map[Debug_Type_Key]int,
 		refs:  [dynamic]Debug_Type_Ref,
 	}
 
@@ -987,11 +995,29 @@ emit_elf :: proc(
 		return {t, false}
 	}
 
+	// The canonical hash looks through an alias, so the alias is dropped here
+	// too; otherwise the emitted name would depend on which copy came first.
+	debug_type_unalias :: proc(t: ^checker.Type) -> ^checker.Type {
+		t := t
+		for t != nil && t.kind == .Type_Named {
+			e := t.Named.type_name
+			if e == nil || !e.TypeName.is_type_alias do break
+			t = t.Named.base
+		}
+		return t
+	}
+
+	debug_type_key :: proc(type: Debug_Type) -> Debug_Type_Key {
+		return {checker.type_hash_canonical_type(type.type), type.is_ptr}
+	}
+
 	debug_type_ref :: proc(types: ^Debug_Types, type: Debug_Type) -> int {
-		if idx, ok := types.index[type]; ok do return idx
+		type := Debug_Type{debug_type_unalias(type.type), type.is_ptr}
+		key := debug_type_key(type)
+		if idx, ok := types.index[key]; ok do return idx
 		idx := len(types.list)
 		append(&types.list, type)
-		types.index[type] = idx
+		types.index[key] = idx
 		return idx
 	}
 
