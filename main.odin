@@ -15,6 +15,7 @@ import "core:thread"
 import "core:time"
 import "host"
 import jobs "pool"
+import "vendored/odin-son/bac"
 import "vendored/odin-son/utils/arna"
 
 Command_Flags :: struct {
@@ -208,6 +209,7 @@ run :: proc(args: []string) -> int {
 		return 1
 	}
 	bc.thread_count = thread_count
+	if build do bac.init_custom_fmt()
 	// main.cpp:4853-4854: one pool for the whole compile. This thread is thread 0
 	// and works whenever it waits; the others persist until the deferred destroy.
 	checker.init_global_thread_pool()

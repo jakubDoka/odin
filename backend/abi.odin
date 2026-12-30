@@ -389,8 +389,8 @@ lb_abi_assign_registers :: proc(
 	}
 }
 
-lb_abi_stack_slot :: proc(type: ^Type, offset: ^int) -> (padding, size: int) {
-	align := clamp(int(checker.type_align_of(type)), 8, 16)
+lb_abi_stack_slot :: proc(type: ^Type, offset: ^int) -> (padding, size, align: int) {
+	align = clamp(int(checker.type_align_of(type)), 8, 16)
 	padding = mem.align_forward_int(offset^, align) - offset^
 	size = mem.align_forward_int(int(checker.type_size_of(type)), 8)
 	offset^ += padding + size
@@ -470,7 +470,7 @@ lb_abi_param :: proc(
 		}
 		return {node = addr.node, type = type, is_address = true}
 	case .Stack:
-		padding, size := lb_abi_stack_slot(type, stack_offset)
+	padding, size, _ := lb_abi_stack_slot(type, stack_offset)
 		if padding != 0 do lb_abi_param_stack(p, gen, "abi.pad", padding)
 		addr := lb_abi_param_stack(p, gen, name, size)
 		return {node = addr, type = type, is_address = true}
@@ -547,9 +547,9 @@ lb_abi_extend :: proc(p: ^lbProcedure, value: lbValue) -> lbValue {
 	}
 }
 
-lb_abi_outgoing_slot :: proc(p: ^lbProcedure, size: int) -> bac.Node_ID {
-	slot := bac.add_local(&p.ir, "abi.out", p.ir.entry)
-	bac.set_local_size(&p.ir, slot, i32(size))
+lb_abi_outgoing_slot :: proc(p: ^lbProcedure, size: int, align := 8) -> bac.Node_ID {
+	slot := bac.add_local(&p.ir, "abi.out", p.ir.entry, 0)
+	bac.set_local_layout(&p.ir, slot, i32(size), u32(align))
 	return lb_retain(p, slot)
 }
 
@@ -575,7 +575,12 @@ lb_abi_call :: proc(
 	}
 	assert(len(args) == len(ft.args))
 
-	regs := make([dynamic]bac.Node_ID, 3, 4 + 2 * len(args), p.allocator)
+	regs := make(
+		[dynamic]bac.Node_ID,
+		bac.CALL_PREFIX,
+		bac.CALL_PREFIX + 1 + 2 * len(args),
+		p.allocator,
+	)
 	spills := make([dynamic]bac.Node_ID, 0, len(args), p.allocator)
 	if ft.ccid == LB_AMD64_SWIFTSELF_CC {
 		ctx := lb_find_or_generate_context_ptr(p)
@@ -637,9 +642,9 @@ lb_abi_call :: proc(
 			value = lb_abi_argument_pointer(p, value, arg.type, ft.is_foreign)
 		}
 		if arg.kind == .Stack || arg.spilled {
-			padding, size := lb_abi_stack_slot(value.type, &stack_offset)
+			padding, size, align := lb_abi_stack_slot(value.type, &stack_offset)
 			if padding != 0 do append(&spills, lb_abi_outgoing_slot(p, padding))
-			slot := lb_abi_outgoing_slot(p, size)
+			slot := lb_abi_outgoing_slot(p, size, align)
 			addr := lb_retain(p, bac.add_local_addr(&p.ir, "abi.out", slot))
 			lb_emit_store(p, {node = addr, type = value.type}, value)
 			append(&spills, slot)
@@ -678,8 +683,8 @@ lb_abi_call :: proc(
 			storage, ok := lb_abi_loaded_storage(p, la.value)
 			if !ok do continue
 			reached := lb_abi_reaches_local(p, stored[:], storage)
-			for node, r in regs[3:] {
-				if r + 3 != la.reg do reached ||= lb_abi_reaches_local(p, {node}, storage)
+			for node, r in regs[bac.CALL_PREFIX:] {
+				if r + bac.CALL_PREFIX != la.reg do reached ||= lb_abi_reaches_local(p, {node}, storage)
 			}
 			if !reached do regs[la.reg] = storage
 		}
@@ -1098,6 +1103,7 @@ lb_abi_restore_body :: proc(p, saved: ^lbProcedure) {
 	p.allocator = saved.allocator
 	p.entry, p.current, p.exit = saved.entry, saved.current, saved.exit
 	p.result, p.root_mem = saved.result, saved.root_mem
+	p.local_scope = saved.local_scope
 	p.retained = saved.retained
 	p.load_addresses, p.address_info = saved.load_addresses, saved.address_info
 	p.compound_locals = saved.compound_locals

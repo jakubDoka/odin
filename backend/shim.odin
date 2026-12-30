@@ -38,6 +38,7 @@ lbProcedure :: struct {
 	entry, current, exit: ^lbBlock,
 	result:               ^lbPhi,
 	root_mem:             bac.Node_ID,
+	local_scope:          bac.Node_ID,
 	retained:             [dynamic]bac.Node_ID,
 	load_addresses:       map[bac.Node_ID]lbAddr,
 	address_info:         map[bac.Node_ID]lbAddressInfo,
@@ -106,6 +107,7 @@ lb_begin_graph :: proc(
 	// precede the first node.
 	p.ir.has_dbg = checker.IS_ODIN_DEBUG()
 	p.root_mem = ssa.start_proc(&p.ir, graph, temps)
+	p.local_scope = bac.add_local_scope(&p.ir, "lscope", p.ir.entry)
 	// NOTE: tools/backend-spike builds procedures without a module
 	if p.module != nil do p.ir.stats = lb_worker_stats(p.module.backend_pool)
 	p.entry = lb_create_block(p, "entry")
@@ -1941,16 +1943,14 @@ lb_add_local_aligned :: proc(
 
 	size := max(checker.type_size_of(type), 1)
 	node: bac.Node_ID
-	// bac places a local of size S at a multiple of min(16, 2^ctz(S)).
-	if alignment <= min(16, size & -size) {
+	local := bac.add_local(&p.ir, name, p.root_mem, p.local_scope)
+	if alignment <= 16 {
 		assert(size <= i64(max(i32)))
-		local := bac.add_local(&p.ir, name, p.root_mem)
-		bac.set_local_size(&p.ir, local, i32(size))
+		bac.set_local_layout(&p.ir, local, i32(size), u32(alignment))
 		node = bac.add_local_addr(&p.ir, name, local)
 	} else {
 		assert(size + alignment - 1 <= i64(max(i32)) - 7)
-		local := bac.add_local(&p.ir, name, p.root_mem)
-		bac.set_local_size(&p.ir, local, i32(size + alignment - 1))
+		bac.set_local_layout(&p.ir, local, i32(size + alignment - 1), 1)
 		node = aligned_local_address(p, name, local, alignment)
 	}
 	addr := lbAddr {
@@ -2237,9 +2237,9 @@ lb_emit_call :: proc(
 ) -> lbValue {
 	b := lb_current_block(p)
 	context.allocator, _ = host.scratch_begin(p.allocator)
-	regs := make([dynamic]bac.Node_ID, 0, bac.CALL_PREFIX + len(args))
+	regs := make([dynamic]bac.Node_ID, bac.CALL_PREFIX, bac.CALL_PREFIX + len(args))
 	spills := make([dynamic]bac.Node_ID, 0, len(args))
-	append(&regs, b.ctrl, b.mem, bac.find_or_create_node(&p.ir, .Sym))
+	regs[0], regs[1], regs[2] = b.ctrl, b.mem, bac.find_or_create_node(&p.ir, .Sym)
 
 	used: [2]int
 	for arg in args {
@@ -2307,6 +2307,7 @@ lb_seal_procedure :: proc(p: ^lbProcedure, flags: bac.Opt_Flags) {
 }
 
 lb_optimize_graph :: proc(ir: ^bac.Proc) {
+	lb_graph_display_scope(ir)
 	hints := amd64.OPT_HINTS
 	// Select if-conversion is correct here but no heuristic tried made the
 	// self-built compiler faster single-threaded: converting broadly removes
@@ -2321,6 +2322,7 @@ lb_emit_proc_code :: proc(
 	buf: bac.Codegen_Emit_Buf,
 	mode: bac.Regalloc_Mode,
 ) -> bac.Codegen_Output {
+	lb_graph_display_scope(&p.ir)
 	assert(p.finished && p.ir.node_spec == &ssa.SPEC)
 	context.allocator, _ = host.scratch_begin(p.allocator)
 	p.ir.node_spec = &amd64.SPEC
@@ -2362,4 +2364,17 @@ lb_emit_proc_code :: proc(
 			lib_calls = {copy = {id = ELF_MEMMOVE_ID}, set = {id = ELF_MEMSET_ID}},
 		},
 	)
+}
+
+@(deferred_out = lb_restore_graph_display)
+lb_graph_display_scope :: proc(ir: ^bac.Proc) -> (previous: type_of(bac.current_prc)) {
+	previous = bac.current_prc
+	when len(bac.current_prc) != 0 {
+		bac.current_prc[0] = ir
+	}
+	return
+}
+
+lb_restore_graph_display :: proc(previous: type_of(bac.current_prc)) {
+	bac.current_prc = previous
 }
